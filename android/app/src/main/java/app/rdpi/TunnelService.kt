@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Handler
 import android.os.Looper
+import android.content.pm.PackageManager
 import android.os.ParcelFileDescriptor
 import java.io.IOException
 import java.net.DatagramSocket
@@ -114,11 +115,19 @@ class TunnelService : VpnService() {
     private fun tunnel(stopFd: Int) {
         val profile = requireNotNull(Vault(this).profile())
         val native = NativeClient { update(TunnelState.UP) }
-        val tun = Builder().setSession("R-DPI").setMtu(1280)
+        val builder = Builder().setSession("R-DPI").setMtu(1280)
             .addAddress(profile.address, 32)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1").addDnsServer("9.9.9.9")
-            .setBlocking(false).setConfigureIntent(openApp()).establish()
+            .setBlocking(false).setConfigureIntent(openApp())
+        for (pkg in Vault(this).excluded()) {
+            try {
+                builder.addDisallowedApplication(pkg)
+            } catch (_: PackageManager.NameNotFoundException) {
+                // Uninstalled since the choice was made.
+            }
+        }
+        val tun = builder.establish()
         requireNotNull(tun).use { device ->
             while (!stopped) {
                 val result = try {

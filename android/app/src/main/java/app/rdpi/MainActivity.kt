@@ -24,6 +24,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -288,6 +289,15 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
         }
         if (showQr) QrDialog(saved) { showQr = false }
     }
+    var showApps by remember { mutableStateOf(false) }
+    var excluded by remember { mutableStateOf(Vault(context).excluded()) }
+    TextButton({ showApps = true }) {
+        Text(if (excluded.isEmpty()) "Приложения напрямую" else "Приложения напрямую (${excluded.size})")
+    }
+    if (showApps) DirectApps(excluded, status.active, { chosen ->
+        excluded = chosen
+        showApps = false
+    }) { showApps = false }
     Text("IPv4 и DNS идут через VPN. Один ключ рассчитан на одно активное устройство.",
         color = Muted, style = MaterialTheme.typography.bodyMedium)
     replace?.let { profile ->
@@ -296,6 +306,59 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
             confirmButton = { TextButton({ replace = null; save(profile) }) { Text("Заменить") } },
             dismissButton = { TextButton({ replace = null }) { Text("Отмена") } })
     }
+}
+
+@Composable
+private fun DirectApps(excluded: Set<String>, active: Boolean, save: (Set<String>) -> Unit, close: () -> Unit) {
+    val context = LocalContext.current
+    val apps = remember {
+        val pm = context.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION") pm.queryIntentActivities(intent, 0)
+        }
+        resolved.map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+            .distinctBy { it.first }.sortedBy { it.second.lowercase() }
+    }
+    var chosen by remember { mutableStateOf(excluded) }
+    AlertDialog(
+        onDismissRequest = close, title = { Text("Обход VPN") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Выбранные приложения всегда работают напрямую, без туннеля." +
+                    if (active) " Применится после переподключения." else "",
+                    color = Muted, style = MaterialTheme.typography.bodyMedium)
+                LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                    items(apps.size) { i ->
+                        val (pkg, label) = apps[i]
+                        Row(
+                            Modifier.fillMaxWidth().selectable(
+                                pkg in chosen, true, Role.Checkbox
+                            ) {
+                                chosen = if (pkg in chosen) chosen - pkg else chosen + pkg
+                            }.padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(pkg in chosen, null)
+                            Column(Modifier.padding(start = 4.dp)) {
+                                Text(label, fontWeight = FontWeight.Medium)
+                                Text(pkg, color = Muted, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton({
+                Vault(context).exclude(chosen)
+                save(chosen)
+            }) { Text("Сохранить") }
+        },
+        dismissButton = { TextButton(close) { Text("Отмена") } }
+    )
 }
 
 @Composable

@@ -67,4 +67,10 @@ class Vault(context: Context) {
     fun trust(host: String, fingerprint: String) {
         check(prefs.edit().putString("ssh:$host", fingerprint).commit())
     }
+
+    // Package names are not secret; the encryption above is only for keys and links.
+    fun excluded(): Set<String> = prefs.getStringSet("excluded", emptySet()) ?: emptySet()
+    fun exclude(packages: Set<String>) {
+        check(prefs.edit().putStringSet("excluded", packages).commit())
+    }
 }
