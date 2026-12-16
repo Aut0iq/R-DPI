@@ -28,7 +28,21 @@ pair r r1 10.2.0.1 x x0 10.2.0.2
 pair x eth0 198.51.100.1 testpeer peer0 198.51.100.2
 
 # Optional NETEM args: e.g. "delay 85ms" on the R<->X legs to mimic the internet.
-if [ "${NETEM-}" ]; then
+# NETEM=hoster emulates the production RU hoster: UDP policed to ~800kbit
+# (74pps x 1358B), TCP flows with delay only.
+if [ "${NETEM-}" = hoster ]; then
+    for leg in r:r1 x:x0; do
+        ns=${leg%%:*}; dev=${leg##*:}
+        ip netns exec "$ns" sh -c "
+            tc qdisc add dev $dev root handle 1: prio bands 3 priomap 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
+            tc qdisc add dev $dev parent 1:1 handle 11: netem delay 85ms 5ms rate 800kbit
+            tc qdisc add dev $dev parent 1:2 handle 12: netem delay 85ms 5ms
+            tc qdisc add dev $dev parent 1:3 handle 13: netem delay 85ms 5ms
+            tc filter add dev $dev parent 1:0 protocol ip u32 match ip protocol 17 0xff flowid 1:1
+            tc filter add dev $dev parent 1:0 protocol ip u32 match ip protocol 6 0xff flowid 1:2
+        " 2>/dev/null || true
+    done
+elif [ "${NETEM-}" ]; then
     ip netns exec r tc qdisc add dev r1 root netem $NETEM 2>/dev/null || true
     ip netns exec x tc qdisc add dev x0 root netem $NETEM 2>/dev/null || true
 fi
@@ -43,9 +57,10 @@ ip -n c route add 198.51.100.2/32 dev proto0 src 10.77.0.2
 ip netns exec x sysctl -qw net.ipv4.ip_forward=1
 ip netns exec x nft -f /mnt/f/Proto/linux/exit.nft
 
-ip netns exec x "$bin" x /run/keys/x.key 10.2.0.2:41002 proto0 10.77.0.2 &
-ip netns exec r "$bin" r /run/keys/r.key 10.1.0.1:41001 10.2.0.2:41002 &
-ip netns exec c "$bin" c /run/keys/c.key 10.1.0.1:41001 proto0 10.77.0.2 &
+mode=${MODE-}
+ip netns exec x "$bin" x /run/keys/x.key 10.2.0.2:41002 proto0 10.77.0.2 $mode &
+ip netns exec r "$bin" r /run/keys/r.key 10.1.0.1:41001 10.2.0.2:41002 $mode &
+ip netns exec c "$bin" c /run/keys/c.key 10.1.0.1:41001 proto0 10.77.0.2 $mode &
 sleep 1
 
 ip netns exec testpeer python3 -u - <<'PY' &
@@ -67,8 +82,9 @@ sleep 2
 ip netns exec c python3 - <<'PY'
 import socket
 import time
+import os
 chunk = bytes(65536)
-total = 20 * 1024 * 1024
+total = int(os.environ.get("SIZE", "20")) * 1024 * 1024
 start = time.monotonic()
 with socket.create_connection(("198.51.100.2", 9001), timeout=10) as conn:
     sent = 0
