@@ -3,11 +3,7 @@ use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
 
-mod node;
-mod session;
-mod transport;
-mod tun;
-mod wire;
+use rdpi::{node, session, tun};
 
 const USAGE: &str = "\
 R-DPI (Retarded-DPI) - Linux UDP VPN

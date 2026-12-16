@@ -1,8 +1,12 @@
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, RawFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 
 use crate::wire::MTU;
@@ -13,6 +17,14 @@ pub struct Tun {
 }
 
 impl Tun {
+    pub fn attached(file: File, client: Ipv4Addr) -> io::Result<Self> {
+        if !client.is_private() {
+            return Err(io::Error::other("expected a private client IPv4"));
+        }
+        Ok(Self { file, client })
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn open(name: &str, client: Ipv4Addr) -> io::Result<Self> {
         if !client.is_private()
             || name.is_empty()
@@ -50,7 +62,7 @@ impl Tun {
         if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF as _, &mut req) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { file, client })
+        Self::attached(file, client)
     }
 
     pub fn fd(&self) -> RawFd {

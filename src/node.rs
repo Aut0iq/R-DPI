@@ -26,25 +26,37 @@ fn connect(peer: SocketAddr) -> io::Result<UdpSocket> {
     Ok(sock)
 }
 
-fn wait(sock: &UdpSocket, other: Option<RawFd>, delay: Duration) -> io::Result<(bool, bool)> {
+fn wait(
+    sock: &UdpSocket,
+    other: Option<RawFd>,
+    delay: Duration,
+    cancel: Option<RawFd>,
+) -> io::Result<(bool, bool)> {
     let event = |fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     };
-    let mut fds = [event(sock.as_raw_fd()), event(other.unwrap_or(-1))];
+    let mut fds = [
+        event(sock.as_raw_fd()),
+        event(other.unwrap_or(-1)),
+        event(cancel.unwrap_or(-1)),
+    ];
     let timeout = libc::timespec {
         tv_sec: 0,
         tv_nsec: delay.min(TICK).as_nanos() as _,
     };
-    // Both file descriptors are borrowed for the duration of this synchronous call.
-    let n = unsafe { libc::ppoll(fds.as_mut_ptr(), 2, &timeout, std::ptr::null()) };
+    // Android closes the writer of a pipe to interrupt both the handshake and the data loop.
+    let n = unsafe { libc::ppoll(fds.as_mut_ptr(), fds.len() as _, &timeout, std::ptr::null()) };
     if n < 0 {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::Interrupted {
             return Ok((false, false));
         }
         return Err(error);
+    }
+    if fds[2].revents != 0 {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "client stopped"));
     }
     if fds
         .iter()
@@ -214,6 +226,7 @@ fn dial(
     remote: SocketAddr,
     device: &Device,
     keys: &Keys,
+    cancel: Option<RawFd>,
 ) -> io::Result<Option<Circuit>> {
     let (mut e, e1) = keys
         .back
@@ -231,6 +244,7 @@ fn dial(
                 sock,
                 None,
                 deadline.saturating_duration_since(Instant::now()),
+                cancel,
             )?
             .0
             {
@@ -251,31 +265,66 @@ fn dial(
     Ok(None)
 }
 
+pub struct Client {
+    device: Device,
+    keys: Keys,
+}
+
+impl Client {
+    pub fn new(tun: Tun, keys: Keys, reliable: bool) -> Self {
+        Self {
+            device: Device::Local {
+                tun,
+                client: true,
+                reliable,
+            },
+            keys,
+        }
+    }
+
+    pub fn run_once(
+        &self,
+        sock: &UdpSocket,
+        cancel: Option<RawFd>,
+        ready: impl FnOnce(),
+    ) -> io::Result<()> {
+        sock.set_nonblocking(true)?;
+        let Some(mut active) = dial(sock, sock.peer_addr()?, &self.device, &self.keys, cancel)?
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "handshake timed out",
+            ));
+        };
+        let mut notify = Some(ready);
+        while !active.expired(true) {
+            let (fd, delay) = active.prepare(&self.device, sock)?;
+            if matches!(&active.payload, Payload::Endpoint(t) if t.ready) {
+                if let Some(f) = notify.take() {
+                    f();
+                }
+            }
+            let (network, local) = wait(sock, fd, delay, cancel)?;
+            if local {
+                active.forward_tun_packet(&self.device, sock)?;
+            }
+            if network {
+                if let Some((peer, data)) = receive(sock)? {
+                    active.inbound(&self.device, peer, &data)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn client(remote: SocketAddr, tun: Tun, keys: Keys, reliable: bool) -> io::Result<()> {
-    let device = Device::Local {
-        tun,
-        client: true,
-        reliable,
-    };
+    let client = Client::new(tun, keys, reliable);
     loop {
         let sock = connect(remote)?;
-        if let Some(mut active) = dial(&sock, remote, &device, &keys)? {
-            let mut announced = false;
-            while !active.expired(true) {
-                let (fd, delay) = active.prepare(&device, &sock)?;
-                if !announced && matches!(&active.payload, Payload::Endpoint(t) if t.ready) {
-                    eprintln!("C: end-to-end session ready");
-                    announced = true;
-                }
-                let (network, local) = wait(&sock, fd, delay)?;
-                if local {
-                    active.forward_tun_packet(&device, &sock)?;
-                }
-                if network {
-                    if let Some((peer, data)) = receive(&sock)? {
-                        active.inbound(&device, peer, &data)?;
-                    }
-                }
+        if let Err(e) = client.run_once(&sock, None, || eprintln!("C: end-to-end session ready")) {
+            if e.kind() != io::ErrorKind::TimedOut {
+                return Err(e);
             }
         }
         eprintln!("C: session expired or handshake timed out; reconnecting");
@@ -463,7 +512,7 @@ impl Server {
                 (None, Device::Upstream(up)) => (Some(up.as_raw_fd()), TICK),
                 (None, Device::Local { .. }) => (None, TICK),
             };
-            let (network, local) = wait(&self.sock, fd, delay)?;
+            let (network, local) = wait(&self.sock, fd, delay, None)?;
             if local {
                 match &self.device {
                     Device::Upstream(up) => {

@@ -2,4 +2,17 @@
 /target/
 /dist/*
 !/dist/proto-linux-amd64
+!/dist/R-DPI.apk
+/.signing/
+*.p12
 *.key
+/android/.gradle/
+/android/.kotlin/
+/android/.idea/
+/android/local.properties
+/android/build/
+/android/app/build/
+/android/native/target/
+/android/app/src/main/jniLibs/
+*.jks
+*.keystore

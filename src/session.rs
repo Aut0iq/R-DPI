@@ -63,13 +63,22 @@ pub fn load(role: u8, path: &str) -> io::Result<Keys> {
     }
     let mut data = Zeroizing::new([0; 81]);
     f.read_exact(data.as_mut())?;
+    decode(role, data.as_ref())
+}
+
+pub fn decode(role: u8, data: &[u8]) -> io::Result<Keys> {
     let (front, back) = match role {
         b'c' => (b'A', b'E'),
         b'r' => (b'A', b'B'),
         b'x' => (b'B', b'E'),
         _ => return Err(io::Error::other("unknown role")),
     };
-    if data[0] != role || data[17..49] == data[49..] {
+    if data.len() != 81
+        || data[0] != role
+        || data[17..49] == data[49..]
+        || data[17..49] == [0; 32]
+        || data[49..] == [0; 32]
+    {
         return Err(io::Error::other("wrong role or duplicate keys"));
     }
     Ok(Keys {

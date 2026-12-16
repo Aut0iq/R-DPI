@@ -6,6 +6,9 @@ edition = "2024"
 rust-version = "1.87"
 publish = false
 
+[lib]
+name = "rdpi"
+
 [[bin]]
 name = "proto"
 path = "src/main.rs"

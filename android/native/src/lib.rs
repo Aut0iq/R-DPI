@@ -1,0 +1,53 @@
+use std::fs::File;
+use std::io;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::os::fd::{BorrowedFd, OwnedFd};
+
+use jni::JNIEnv;
+use jni::objects::{JByteArray, JObject};
+use jni::sys::jint;
+use rdpi::{node::Client, session, tun::Tun};
+use zeroize::Zeroizing;
+
+fn duplicate(fd: jint) -> io::Result<OwnedFd> {
+    // The VPN service keeps its ParcelFileDescriptors open until this call returns.
+    unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_rdpi_NativeClient_run(
+    mut env: JNIEnv,
+    receiver: JObject,
+    tun: jint,
+    udp: jint,
+    cancel: jint,
+    address: jint,
+    key: JByteArray,
+) -> jint {
+    if tun < 0 || udp < 0 || cancel < 0 {
+        return -1;
+    }
+    let Ok(raw) = env.convert_byte_array(&key) else {
+        return -1;
+    };
+    let raw = Zeroizing::new(raw);
+    let Ok(keys) = session::decode(b'c', &raw) else {
+        return -1;
+    };
+    let (Ok(tun), Ok(udp)) = (duplicate(tun), duplicate(udp)) else {
+        return -1;
+    };
+    let Ok(tun) = Tun::attached(File::from(tun), Ipv4Addr::from(address as u32)) else {
+        return -1;
+    };
+    let client = Client::new(tun, keys, false);
+    let result = client.run_once(&UdpSocket::from(udp), Some(cancel), || {
+        let _ = env.call_method(&receiver, "onReady", "()V", &[]);
+    });
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => 1,
+        Ok(()) => 2,
+        Err(_) => 3,
+    }
+}

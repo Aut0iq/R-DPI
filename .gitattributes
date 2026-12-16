@@ -1,2 +1,5 @@
 * text=auto eol=lf
 /dist/* binary
+*.jar binary
+*.apk binary
+*.bat text eol=crlf
