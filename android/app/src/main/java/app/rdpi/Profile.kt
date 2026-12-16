@@ -20,7 +20,7 @@ fun validateServer(text: String) {
     require(first in 1..223 && first != 127 && value ushr 16 != 0xa9fe)
 }
 
-class Profile(val entry: String, val port: Int, val address: String, val key: ByteArray) {
+class Profile(val entry: String, val port: Int, val address: String, val key: ByteArray, val tcp: Boolean = false) {
     val clientIp = ipv4(address)
 
     init {
@@ -32,17 +32,26 @@ class Profile(val entry: String, val port: Int, val address: String, val key: By
         require((17..48).any { key[it] != 0.toByte() } && (49..80).any { key[it] != 0.toByte() })
     }
 
+    fun transport(value: Boolean) = Profile(entry, port, address, key, value)
+
     fun link(): String {
         val data = Base64.getUrlEncoder().withoutPadding().encodeToString(key)
-        return "rdpi://v1/$entry/$port/$address/$data"
+        val mode = if (tcp) "tcp" else "udp"
+        return "rdpi://v2/$mode/$entry/$port/$address/$data"
     }
 
     companion object {
-        private val format = Regex("""rdpi://v1/([0-9.]{7,15})/([1-9][0-9]{0,4})/([0-9.]{7,15})/([A-Za-z0-9_-]{108})""")
+        private val formatV1 = Regex("""rdpi://v1/([0-9.]{7,15})/([1-9][0-9]{0,4})/([0-9.]{7,15})/([A-Za-z0-9_-]{108})""")
+        private val formatV2 = Regex("""rdpi://v2/(udp|tcp)/([0-9.]{7,15})/([1-9][0-9]{0,4})/([0-9.]{7,15})/([A-Za-z0-9_-]{108})""")
 
         fun parse(input: String): Profile {
             require(input.length <= 256)
-            val match = requireNotNull(format.matchEntire(input.trim()))
+            val trimmed = input.trim()
+            formatV2.matchEntire(trimmed)?.let {
+                val (mode, endpoint, port, client, secret) = it.destructured
+                return Profile(endpoint, port.toInt(), client, Base64.getUrlDecoder().decode(secret), mode == "tcp")
+            }
+            val match = requireNotNull(formatV1.matchEntire(trimmed))
             val (endpoint, port, client, secret) = match.destructured
             return Profile(endpoint, port.toInt(), client, Base64.getUrlDecoder().decode(secret))
         }

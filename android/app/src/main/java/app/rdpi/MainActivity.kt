@@ -278,6 +278,19 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
             candidate != null -> save(candidate)
         }
     }
+    if (!importing && saved != null) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Segments(listOf("UDP", "TCP"), if (saved.tcp) 1 else 0, !status.active) { choice ->
+                val tcp = choice == 1
+                if (tcp != saved.tcp) model.save(saved.transport(tcp)) {}
+            }
+            Text(
+                if (status.active) "Транспорт переключается при отключённом VPN."
+                else "TCP помогает, где оператор или сеть задушили UDP.",
+                color = Muted, style = MaterialTheme.typography.bodyMedium
+            )
+        }
+    }
     if (saved != null) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton({ showQr = true }) { Text("Ключ и QR-код") }

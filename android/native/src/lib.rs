@@ -1,12 +1,12 @@
 use std::fs::File;
 use std::io;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, TcpStream, UdpSocket};
 use std::os::fd::{BorrowedFd, OwnedFd};
 
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JObject};
 use jni::sys::jint;
-use rdpi::{node::Client, session, tun::Tun};
+use rdpi::{node::Client, session, tcpnode::StreamClient, tun::Tun};
 use zeroize::Zeroizing;
 
 fn duplicate(fd: jint) -> io::Result<OwnedFd> {
@@ -19,12 +19,13 @@ pub extern "system" fn Java_app_rdpi_NativeClient_run(
     mut env: JNIEnv,
     receiver: JObject,
     tun: jint,
-    udp: jint,
+    transport: jint,
     cancel: jint,
     address: jint,
     key: JByteArray,
+    tcp: jint,
 ) -> jint {
-    if tun < 0 || udp < 0 || cancel < 0 {
+    if tun < 0 || transport < 0 || cancel < 0 {
         return -1;
     }
     let Ok(raw) = env.convert_byte_array(&key) else {
@@ -34,16 +35,21 @@ pub extern "system" fn Java_app_rdpi_NativeClient_run(
     let Ok(keys) = session::decode(b'c', &raw) else {
         return -1;
     };
-    let (Ok(tun), Ok(udp)) = (duplicate(tun), duplicate(udp)) else {
+    let (Ok(tun), Ok(socket)) = (duplicate(tun), duplicate(transport)) else {
         return -1;
     };
     let Ok(tun) = Tun::attached(File::from(tun), Ipv4Addr::from(address as u32)) else {
         return -1;
     };
-    let client = Client::new(tun, keys, false);
-    let result = client.run_once(&UdpSocket::from(udp), Some(cancel), || {
-        let _ = env.call_method(&receiver, "onReady", "()V", &[]);
-    });
+    let result = if tcp != 0 {
+        StreamClient::new(keys).run_once(TcpStream::from(socket), &tun, Some(cancel), || {
+            let _ = env.call_method(&receiver, "onReady", "()V", &[]);
+        })
+    } else {
+        Client::new(tun, keys, false).run_once(&UdpSocket::from(socket), Some(cancel), || {
+            let _ = env.call_method(&receiver, "onReady", "()V", &[]);
+        })
+    };
     match result {
         Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
         Err(e) if e.kind() == io::ErrorKind::TimedOut => 1,

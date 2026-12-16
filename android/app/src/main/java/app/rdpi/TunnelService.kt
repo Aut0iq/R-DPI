@@ -10,6 +10,10 @@ import android.os.Handler
 import android.os.Looper
 import android.content.pm.PackageManager
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import java.io.IOException
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -19,7 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class NativeClient(private val ready: () -> Unit) {
     companion object { init { System.loadLibrary("rdpi_jni") } }
     fun onReady() = ready()
-    external fun run(tun: Int, udp: Int, cancel: Int, clientIp: Int, key: ByteArray): Int
+    external fun run(tun: Int, transport: Int, cancel: Int, clientIp: Int, key: ByteArray, tcp: Int): Int
 }
 
 enum class TunnelState(val label: String) {
@@ -115,8 +119,14 @@ class TunnelService : VpnService() {
     private fun tunnel(stopFd: Int) {
         val profile = requireNotNull(Vault(this).profile())
         val native = NativeClient { update(TunnelState.UP) }
+        // Each transport exits through its own tun at the server: the TCP exit
+        // expects the client one /30 higher, matching install.sh (rdpi1).
+        val clientIp = if (profile.tcp) profile.clientIp + 0x100 else profile.clientIp
+        val clientAddress = if (profile.tcp) {
+            "${clientIp ushr 24}.${clientIp ushr 16 and 255}.${clientIp ushr 8 and 255}.${clientIp and 255}"
+        } else profile.address
         val builder = Builder().setSession("R-DPI").setMtu(1280)
-            .addAddress(profile.address, 32)
+            .addAddress(clientAddress, 32)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1").addDnsServer("9.9.9.9")
             .setBlocking(false).setConfigureIntent(openApp())
@@ -131,11 +141,17 @@ class TunnelService : VpnService() {
         requireNotNull(tun).use { device ->
             while (!stopped) {
                 val result = try {
-                    DatagramSocket(0).use { socket ->
-                        check(protect(socket)) { "Cannot protect VPN transport" }
-                        socket.connect(InetSocketAddress(profile.entry, profile.port))
-                        ParcelFileDescriptor.fromDatagramSocket(socket).use { udp ->
-                            native.run(device.fd, udp.fd, stopFd, profile.clientIp, profile.key)
+                    if (profile.tcp) {
+                        dialTcp(profile).use { transport ->
+                            native.run(device.fd, transport.fd, stopFd, clientIp, profile.key, 1)
+                        }
+                    } else {
+                        DatagramSocket(0).use { socket ->
+                            check(protect(socket)) { "Cannot protect VPN transport" }
+                            socket.connect(InetSocketAddress(profile.entry, profile.port))
+                            ParcelFileDescriptor.fromDatagramSocket(socket).use { udp ->
+                                native.run(device.fd, udp.fd, stopFd, clientIp, profile.key, 0)
+                            }
                         }
                     }
                 } catch (_: IOException) { 3 }
@@ -144,6 +160,44 @@ class TunnelService : VpnService() {
                 update(TunnelState.RETRY)
                 Thread.sleep(1800)
             }
+        }
+    }
+
+    // A connected TCP socket the VPN itself cannot capture. Nonblocking connect
+    // with a bounded wait keeps the stop button responsive on dead routes.
+    private fun dialTcp(profile: Profile): ParcelFileDescriptor {
+        val fd = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0)
+        val dup = try {
+            ParcelFileDescriptor.dup(fd)
+        } catch (e: Exception) {
+            Os.close(fd)
+            throw e
+        }
+        try {
+            check(protect(dup.fd)) { "Cannot protect VPN transport" }
+            val flags = Os.fcntlInt(fd, OsConstants.F_GETFL, 0)
+            Os.fcntlInt(fd, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
+            try {
+                Os.connect(fd, InetSocketAddress(profile.entry, profile.port))
+            } catch (e: ErrnoException) {
+                if (e.errno != OsConstants.EINPROGRESS) throw IOException(e)
+            }
+            val polls = arrayOf(StructPollfd().apply {
+                this.fd = fd
+                events = OsConstants.POLLOUT.toShort()
+            })
+            if (Os.poll(polls, 8000) <= 0) throw IOException("Connection timed out")
+            try {
+                Os.getpeername(fd)
+            } catch (e: ErrnoException) {
+                throw IOException("Connect failed: errno ${e.errno}")
+            }
+            Os.close(fd)
+            return dup
+        } catch (e: Exception) {
+            dup.close()
+            runCatching { Os.close(fd) }
+            throw e
         }
     }
 

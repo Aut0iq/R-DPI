@@ -76,17 +76,32 @@ case "$wan" in ''|*[!a-zA-Z0-9_.:-]*) exit 1 ;; esac
 if ! ip link show dev rdpi0 >/dev/null 2>&1; then
     ip tuntap add dev rdpi0 mode tun user rdpi
 fi
+if ! ip link show dev rdpi1 >/dev/null 2>&1; then
+    ip tuntap add dev rdpi1 mode tun user rdpi
+fi
 [ "$(cat /sys/class/net/rdpi0/owner)" = "$(id -u rdpi)" ]
+[ "$(cat /sys/class/net/rdpi1/owner)" = "$(id -u rdpi)" ]
 if ! ip -4 addr show dev rdpi0 | grep -q 'inet 10\.77\.0\.1/30 '; then
     ip addr add 10.77.0.1/30 dev rdpi0
 fi
+if ! ip -4 addr show dev rdpi1 | grep -q 'inet 10\.77\.1\.1/30 '; then
+    ip addr add 10.77.1.1/30 dev rdpi1
+fi
 ip link set dev rdpi0 mtu 1280 up
+ip link set dev rdpi1 mtu 1280 up
 if ! nft list table ip rdpi_x >/dev/null 2>&1; then
     {
         sed -e "s/^define WAN = .*/define WAN = \"$wan\"/" \
             -e 's/^define TUN = .*/define TUN = "rdpi0"/' \
             -e 's/^table ip proto_x /table ip rdpi_x /' exit.nft
         printf 'add rule ip rdpi_x input udp dport 41002 ip saddr != %s drop\n' "$(cat entry)"
+        printf 'add rule ip rdpi_x input tcp dport 41002 ip saddr != %s drop\n' "$(cat entry)"
+        # The TCP exit lives on rdpi1 with its own /30: one tun cannot be
+        # attached by two processes, so each transport gets an interface.
+        printf 'add rule ip rdpi_x input iifname rdpi1 drop\n'
+        printf 'add rule ip rdpi_x forward iifname rdpi1 oifname "%s" ip saddr 10.77.1.2 ct state { new, established, related } accept\n' "$wan"
+        printf 'add rule ip rdpi_x forward iifname "%s" oifname rdpi1 ip daddr 10.77.1.2 ct state { established, related } accept\n' "$wan"
+        printf 'add rule ip rdpi_x postrouting iifname rdpi1 oifname "%s" ip saddr 10.77.1.2 masquerade\n' "$wan"
     } | nft -f -
 fi
 sysctl -qw net.ipv4.ip_forward=1
@@ -97,6 +112,10 @@ if nft list chain ip filter FORWARD 2>/dev/null | grep -q 'policy drop'; then
     if ! nft list chain ip filter FORWARD 2>/dev/null | grep -q 'iifname "rdpi0"'; then
         nft insert rule ip filter FORWARD iifname rdpi0 oifname "$wan" ip saddr 10.77.0.2 ct state '{ new, established, related }' accept
         nft insert rule ip filter FORWARD iifname "$wan" oifname rdpi0 ip daddr 10.77.0.2 ct state '{ established, related }' accept
+    fi
+    if ! nft list chain ip filter FORWARD 2>/dev/null | grep -q 'iifname "rdpi1"'; then
+        nft insert rule ip filter FORWARD iifname rdpi1 oifname "$wan" ip saddr 10.77.1.2 ct state '{ new, established, related }' accept
+        nft insert rule ip filter FORWARD iifname "$wan" oifname rdpi1 ip daddr 10.77.1.2 ct state '{ established, related }' accept
     fi
 fi
 NET
@@ -119,10 +138,12 @@ UNIT
             bind=0.0.0.0
             if [ "$role" = both ]; then bind=127.0.0.1; fi
             args="$bind:41002 rdpi0 10.77.0.2"
+            tcpargs="$bind:41002 rdpi1 10.77.1.2"
             depends="Requires=rdpi-net.service
 After=rdpi-net.service"
         else
             args="0.0.0.0:41001 $peer:41002"
+            tcpargs=$args
         fi
         cat > "$units/rdpi-$part.service" <<UNIT
 [Unit]
@@ -147,6 +168,30 @@ LimitCORE=0
 WantedBy=multi-user.target
 UNIT
         chmod 0644 "$units/rdpi-$part.service"
+        # The TCP transport shares the port number with UDP; they never conflict.
+        cat > "$units/rdpi-$part-tcp.service" <<UNIT
+[Unit]
+Description=R-DPI node $part (tcp)
+After=network-online.target
+Wants=network-online.target
+$depends
+
+[Service]
+User=rdpi
+Group=rdpi
+ExecStart=$base/proto $part $base/$part.key $tcpargs --tcp
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        chmod 0644 "$units/rdpi-$part-tcp.service"
     done
     printf '%s %s\n' "$role" "$peer" > "$base/deployment"
 fi
@@ -154,8 +199,16 @@ fi
 systemctl daemon-reload
 for part in $roles; do
     systemctl enable --now "rdpi-$part.service" || exit 47
+    # Deployments made before the TCP transport lack the twin services and
+    # the binary for them; their UDP-only installation must still succeed.
+    if [ -f "$units/rdpi-$part-tcp.service" ]; then
+        systemctl enable --now "rdpi-$part-tcp.service" || exit 47
+    fi
 done
 sleep 1
 for part in $roles; do
     systemctl is-active --quiet "rdpi-$part.service" || exit 47
+    if [ -f "$units/rdpi-$part-tcp.service" ]; then
+        systemctl is-active --quiet "rdpi-$part-tcp.service" || exit 47
+    fi
 done
