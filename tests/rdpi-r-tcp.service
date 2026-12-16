@@ -1,0 +1,19 @@
+[Unit]
+Description=R-DPI node r (tcp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rdpi
+Group=rdpi
+ExecStart=/opt/rdpi/proto r /opt/rdpi/r.key 0.0.0.0:41001 2.26.142.242:41002 --tcp
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
