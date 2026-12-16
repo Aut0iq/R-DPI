@@ -36,7 +36,7 @@ class TunnelService : VpnService() {
         val state = MutableStateFlow(TunnelState.OFF)
         private const val CHANNEL = "tunnel"
         private const val NOTIFICATION = 41
-        private const val STOP = "app.rdpi.STOP"
+        const val STOP = "app.rdpi.STOP"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -73,10 +73,14 @@ class TunnelService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) {
+            // stopService/stopSelf alone cannot destroy a service while the system
+            // holds the VPN binding, so teardown must not wait for onDestroy.
+            shutdown()
             stopSelf()
             return START_NOT_STICKY
         }
-        if (worker != null) return START_NOT_STICKY
+        if (worker?.isAlive == true) return START_NOT_STICKY
+        stopped = false
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "VPN", NotificationManager.IMPORTANCE_LOW)
         )
@@ -134,16 +138,22 @@ class TunnelService : VpnService() {
         }
     }
 
+    private fun shutdown() {
+        stopped = true
+        cancel?.close()
+        cancel = null
+        worker?.interrupt()
+        if (state.value != TunnelState.ERROR) state.value = TunnelState.OFF
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
     override fun onRevoke() {
+        shutdown()
         stopSelf()
     }
 
     override fun onDestroy() {
-        stopped = true
-        cancel?.close()
-        worker?.interrupt()
-        if (state.value != TunnelState.ERROR) state.value = TunnelState.OFF
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        shutdown()
         super.onDestroy()
     }
 }

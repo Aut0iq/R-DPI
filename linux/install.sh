@@ -90,6 +90,15 @@ if ! nft list table ip rdpi_x >/dev/null 2>&1; then
     } | nft -f -
 fi
 sysctl -qw net.ipv4.ip_forward=1
+# Docker hosts often run the ip filter FORWARD chain with policy drop. A drop
+# there is terminal for the hook, so the rdpi_x accepts cannot help: the
+# client traffic must be accepted inside that chain itself.
+if nft list chain ip filter FORWARD 2>/dev/null | grep -q 'policy drop'; then
+    if ! nft list chain ip filter FORWARD 2>/dev/null | grep -q 'iifname "rdpi0"'; then
+        nft insert rule ip filter FORWARD iifname rdpi0 oifname "$wan" ip saddr 10.77.0.2 ct state '{ new, established, related }' accept
+        nft insert rule ip filter FORWARD iifname "$wan" oifname rdpi0 ip daddr 10.77.0.2 ct state '{ established, related }' accept
+    fi
+fi
 NET
         cat > "$units/rdpi-net.service" <<'UNIT'
 [Unit]

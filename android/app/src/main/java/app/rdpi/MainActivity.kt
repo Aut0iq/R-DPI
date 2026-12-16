@@ -271,7 +271,7 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
     }
     Action(if (status.active) "Отключиться" else "Подключиться", !importing || candidate != null) {
         when {
-            status.active -> context.stopService(service)
+            status.active -> context.startService(Intent(context, TunnelService::class.java).setAction(TunnelService.STOP))
             !importing -> connect()
             candidate != null && saved != null -> replace = candidate
             candidate != null -> save(candidate)
