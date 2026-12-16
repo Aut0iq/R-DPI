@@ -1,0 +1,24 @@
+# X only. Adapt the WAN name and client address before applying on a VPS.
+define WAN = "eth0"
+define TUN = "proto0"
+define CLIENT = 10.77.0.2
+
+table ip proto_x {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname $TUN drop
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        iifname $TUN oifname $WAN ip saddr $CLIENT ct state { new, established, related } accept
+        iifname $TUN drop
+        iifname $WAN oifname $TUN ip daddr $CLIENT ct state { established, related } accept
+        oifname $TUN drop
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname $TUN oifname $WAN ip saddr $CLIENT masquerade
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "r-dpi"
+version = "0.1.0"
+description = "R-DPI (Retarded-DPI): a two-hop UDP VPN for Linux"
+edition = "2024"
+rust-version = "1.87"
+publish = false
+
+[[bin]]
+name = "proto"
+path = "src/main.rs"
+
+[dependencies]
+chacha20poly1305 = "0.10"
+getrandom = { version = "0.3", features = ["std"] }
+hkdf = "0.12"
+hmac = "0.12"
+libc = "0.2"
+sha2 = "0.10"
+snow = { version = "0.10", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"] }
+zeroize = "1.8"
+
+[profile.release]
+lto = "thin"
+strip = true

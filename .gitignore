@@ -1,0 +1,5 @@
+/.build/
+/target/
+/dist/*
+!/dist/proto-linux-amd64
+*.key

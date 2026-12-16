@@ -1,0 +1,321 @@
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInPlace};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
+pub const MTU: usize = 1358;
+pub const MAX_WIRE: usize = 1452;
+pub const PAD: usize = 32;
+const OVERHEAD: usize = 27;
+const WINDOW: usize = 32768;
+const PN_LIMIT: u64 = 1 << 32;
+pub type Secret = Zeroizing<[u8; 32]>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    Relay = 1,
+    Ip = 3,
+    RelIp = 4,
+    Ctrl = 5,
+    Ack = 6,
+    Ping = 7,
+}
+
+pub struct Frame {
+    pub kind: Kind,
+    pub pn: u64,
+    pub body: Vec<u8>,
+}
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut out = [0; N];
+    getrandom::fill(&mut out).expect("OS randomness unavailable");
+    out
+}
+
+pub fn encode(fields: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for field in fields {
+        out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    out
+}
+
+pub fn expand(root: &Hkdf<Sha256>, info: &[u8]) -> Secret {
+    let mut key = Zeroizing::new([0; 32]);
+    root.expand(info, key.as_mut())
+        .expect("32-byte HKDF expansion");
+    key
+}
+
+fn mac(key: &Secret, parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = <Hmac<Sha256> as Mac>::new_from_slice(key.as_ref()).expect("HMAC key");
+    for part in parts {
+        h.update(part);
+    }
+    h.finalize().into_bytes().into()
+}
+
+fn layout(key: &Secret, label: &[u8], size: usize) -> ([usize; 3], usize) {
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let t = mac(key, &[label, &(size as u16).to_be_bytes()]);
+    let index = u16::from_be_bytes([t[0], t[1]]) as usize % 6;
+    let shift = u16::from_be_bytes([t[2], t[3]]) as usize % size;
+    (ORDERS[index], shift)
+}
+
+pub fn pack(key: &Secret, label: &[u8], fields: [&[u8]; 3]) -> Vec<u8> {
+    let size = fields.iter().map(|s| s.len()).sum();
+    let (order, shift) = layout(key, label, size);
+    let mut buf = Vec::with_capacity(size);
+    for i in order {
+        buf.extend_from_slice(fields[i]);
+    }
+    buf.rotate_left(shift);
+    buf
+}
+
+pub fn unpack<'a>(
+    key: &Secret,
+    label: &[u8],
+    data: &'a mut [u8],
+    widths: [usize; 3],
+) -> Option<[&'a [u8]; 3]> {
+    if data.is_empty() || widths.iter().sum::<usize>() != data.len() {
+        return None;
+    }
+    let (order, shift) = layout(key, label, data.len());
+    data.rotate_right(shift);
+    let mut fields = [&[][..]; 3];
+    let mut pos = 0;
+    for i in order {
+        fields[i] = &data[pos..pos + widths[i]];
+        pos += widths[i];
+    }
+    Some(fields)
+}
+
+struct Direction {
+    cipher: ChaCha20Poly1305,
+    hp: Secret,
+    layout: Secret,
+    pad: Secret,
+    prefix: [u8; 4],
+    ad: Vec<u8>,
+}
+
+impl Direction {
+    fn new(genome: &Hkdf<Sha256>, ctx: &[u8], hash: &[u8], dir: &[u8]) -> Self {
+        let key = |label: &[u8]| expand(genome, &encode(&[ctx, dir, label]));
+        let mut prefix = [0; 4];
+        prefix.copy_from_slice(&key(b"nonce")[..4]);
+        Self {
+            cipher: ChaCha20Poly1305::new((&*key(b"aead")).into()),
+            hp: key(b"hp"),
+            layout: key(b"layout"),
+            pad: key(b"pad"),
+            prefix,
+            ad: encode(&[ctx, hash, dir]),
+        }
+    }
+
+    fn inputs(&self, pn: u64, n: usize) -> ([u8; 12], Vec<u8>) {
+        let mut nonce = [0; 12];
+        nonce[..4].copy_from_slice(&self.prefix);
+        nonce[4..].copy_from_slice(&pn.to_be_bytes());
+        let mut ad = self.ad.clone();
+        ad.extend_from_slice(&2u16.to_be_bytes());
+        ad.extend_from_slice(&(n as u16).to_be_bytes());
+        ad.extend_from_slice(&8u16.to_be_bytes());
+        ad.extend_from_slice(&pn.to_be_bytes());
+        (nonce, ad)
+    }
+
+    fn mask(&self, tag: &[u8]) -> u64 {
+        u64::from_be_bytes(mac(&self.hp, &[tag])[..8].try_into().unwrap())
+    }
+}
+
+// Slot reuse is safe only after the old packet has fallen out of the window.
+struct Replay {
+    highest: u64,
+    seen: Box<[u64]>,
+}
+
+impl Replay {
+    fn permits(&self, pn: u64) -> bool {
+        pn < PN_LIMIT
+            && self.highest.saturating_sub(pn) < WINDOW as u64
+            && self.seen[pn as usize % WINDOW] != pn
+    }
+
+    fn commit(&mut self, pn: u64) {
+        self.highest = self.highest.max(pn);
+        self.seen[pn as usize % WINDOW] = pn;
+    }
+}
+
+pub struct Channel {
+    tx: Direction,
+    rx: Direction,
+    end: bool,
+    next: u64,
+    replay: Replay,
+}
+
+impl Channel {
+    pub fn new(genome: &Hkdf<Sha256>, ctx: &[u8], hash: &[u8], initiator: bool, end: bool) -> Self {
+        let forward = Direction::new(genome, ctx, hash, b"i2r");
+        let reverse = Direction::new(genome, ctx, hash, b"r2i");
+        let (tx, rx) = if initiator {
+            (forward, reverse)
+        } else {
+            (reverse, forward)
+        };
+        Self {
+            tx,
+            rx,
+            end,
+            next: 0,
+            replay: Replay {
+                highest: 0,
+                seen: vec![u64::MAX; WINDOW].into_boxed_slice(),
+            },
+        }
+    }
+
+    pub fn next_pn(&self) -> u64 {
+        self.next
+    }
+
+    fn kind(&self, value: u8, len: usize) -> Option<Kind> {
+        match (self.end, value) {
+            (false, 1) if (OVERHEAD..=MAX_WIRE - OVERHEAD).contains(&len) => Some(Kind::Relay),
+            (true, 3) if (20..=MTU).contains(&len) => Some(Kind::Ip),
+            (true, 4) if (28..=MTU + 8).contains(&len) => Some(Kind::RelIp),
+            (true, 5) if len == 9 => Some(Kind::Ctrl),
+            (true, 6) if (29..=525).contains(&len) => Some(Kind::Ack),
+            (true, 7) if len == 0 => Some(Kind::Ping),
+            _ => None,
+        }
+    }
+
+    pub fn seal(&mut self, kind: Kind, body: &[u8]) -> Option<Vec<u8>> {
+        self.kind(kind as u8, body.len())?;
+        if self.next >= PN_LIMIT {
+            return None;
+        }
+        let pn = self.next;
+        self.next += 1;
+        let mut tail = body.to_vec();
+        if !self.end {
+            let room = PAD.min(MAX_WIRE - OVERHEAD - body.len());
+            let r = mac(&self.tx.pad, &[&self.tx.prefix, &pn.to_be_bytes()]);
+            let n = u32::from_be_bytes(r[..4].try_into().unwrap()) as usize % (room + 1);
+            tail.extend_from_slice(&random::<PAD>()[..n]);
+        }
+        let count = (body.len() as u16).to_be_bytes();
+        let mut msg = pack(&self.tx.layout, b"in", [&[kind as u8], &count, &tail]);
+        let (nonce, ad) = self.tx.inputs(pn, msg.len() + 24);
+        let tag = self
+            .tx
+            .cipher
+            .encrypt_in_place_detached((&nonce).into(), &ad, &mut msg)
+            .ok()?;
+        let q = (pn ^ self.tx.mask(&tag)).to_be_bytes();
+        Some(pack(&self.tx.layout, b"out", [&q, &msg, &tag]))
+    }
+
+    pub fn open(&mut self, wire: &[u8]) -> Option<Frame> {
+        let n = wire.len();
+        if !(OVERHEAD..=MAX_WIRE).contains(&n) {
+            return None;
+        }
+        let mut buf = wire.to_vec();
+        let [q, cipher, tag] = unpack(&self.rx.layout, b"out", &mut buf, [8, n - 24, 16])?;
+        let pn = u64::from_be_bytes(q.try_into().ok()?) ^ self.rx.mask(tag);
+        if !self.replay.permits(pn) {
+            return None;
+        }
+        let (nonce, ad) = self.rx.inputs(pn, n);
+        let mut msg = cipher.to_vec();
+        self.rx
+            .cipher
+            .decrypt_in_place_detached((&nonce).into(), &ad, &mut msg, tag.into())
+            .ok()?;
+        let [kind, len, tail] = unpack(&self.rx.layout, b"in", &mut msg, [1, 2, n - OVERHEAD])?;
+        let len = u16::from_be_bytes(len.try_into().ok()?) as usize;
+        let pad = tail.len().checked_sub(len)?;
+        if pad > if self.end { 0 } else { PAD } {
+            return None;
+        }
+        let kind = self.kind(kind[0], len)?;
+        self.replay.commit(pn);
+        Some(Frame {
+            kind,
+            pn,
+            body: tail[..len].to_vec(),
+        })
+    }
+}
+
+#[cfg(test)]
+pub fn test_endpoints() -> (Channel, Channel) {
+    let root = Hkdf::from_prk(&[7; 32]).unwrap();
+    let channel = |init| Channel::new(&root, b"KAT", &[9; 32], init, true);
+    (channel(true), channel(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn end_frame_matches_independent_chachapoly_vector() {
+        let (mut tx, mut rx) = test_endpoints();
+        let ip = [
+            69, 0, 0, 20, 0, 0, 64, 0, 64, 17, 0, 0, 10, 77, 0, 2, 198, 51, 100, 2,
+        ];
+        // Python cryptography, G=07*32, h=09*32, ctx=KAT, i2r, pn=0.
+        let expected = [
+            252, 98, 39, 231, 1, 243, 58, 33, 29, 131, 70, 11, 233, 210, 156, 208, 111, 196, 26,
+            57, 58, 167, 131, 164, 33, 205, 210, 0, 78, 89, 190, 115, 152, 32, 230, 119, 144, 99,
+            199, 91, 89, 136, 114, 111, 66, 189, 75,
+        ];
+        assert_eq!(tx.seal(Kind::Ip, &ip).unwrap(), expected);
+        assert_eq!(rx.open(&expected).unwrap().body, ip);
+    }
+
+    #[test]
+    fn tampering_never_moves_window_and_replays_are_rejected() {
+        let (mut tx, mut rx) = test_endpoints();
+        let first = tx.seal(Kind::Ping, &[]).unwrap();
+        let second = tx.seal(Kind::Ping, &[]).unwrap();
+        let old = tx.seal(Kind::Ping, &[]).unwrap();
+        tx.next = WINDOW as u64 + 2;
+        let far = tx.seal(Kind::Ping, &[]).unwrap();
+        for i in 0..far.len() {
+            let mut changed = far.clone();
+            changed[i] ^= 1;
+            assert!(rx.open(&changed).is_none());
+        }
+        assert!(tx.open(&first).is_none());
+        assert!(rx.open(&second).is_some());
+        assert!(rx.open(&first).is_some());
+        assert!(rx.open(&first).is_none());
+        assert!(rx.open(&far).is_some());
+        assert!(rx.open(&old).is_none());
+        tx.next = PN_LIMIT;
+        assert!(tx.seal(Kind::Ping, &[]).is_none());
+    }
+}
