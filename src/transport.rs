@@ -181,10 +181,12 @@ impl Transport {
         if self.received_pns.len() > 128 {
             self.received_pns.pop_first();
         }
-        let immediate = self.ack_due.is_some()
-            || matches!(kind, Kind::Ctrl | Kind::Ping)
-            || previous.is_some_and(|last| pn != last + 1);
-        self.ack_due = Some(if immediate { now } else { now + ACK_DELAY });
+        if !matches!(kind, Kind::Ip) {
+            let immediate = self.ack_due.is_some()
+                || matches!(kind, Kind::Ctrl | Kind::Ping)
+                || previous.is_some_and(|last| pn != last + 1);
+            self.ack_due = Some(if immediate { now } else { now + ACK_DELAY });
+        }
         Ok(true)
     }
 
@@ -316,6 +318,11 @@ impl Transport {
         let kind = if self.reliable { Kind::RelIp } else { Kind::Ip };
         let pn = self.end.next_pn();
         let packet = self.end.seal(kind, &data.body)?;
+        if !self.reliable {
+            // shortcut: unreliable tunnels rely on inner TCP for congestion
+            // control, upgrade if UDP-only traffic needs fairness
+            return Some(packet);
+        }
         let bytes = packet.len() + 27 + PAD;
         if self.sent.is_empty() {
             self.probe_at = now + self.pto();

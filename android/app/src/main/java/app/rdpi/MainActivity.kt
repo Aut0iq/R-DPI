@@ -1,4 +1,4 @@
-package app.rdpi
+﻿package app.rdpi
 
 import android.Manifest
 import android.app.Activity
@@ -134,7 +134,7 @@ private fun Home(model: ClientModel) {
                 Image(painterResource(R.drawable.ic_rdpi), null, Modifier.size(42.dp).clip(RoundedCornerShape(13.dp)))
                 Text("R-DPI", fontWeight = FontWeight.Black, fontSize = 29.sp, letterSpacing = (-1).sp, color = Pine)
                 Spacer(Modifier.weight(1f))
-                Text("VPN  /  0.1", fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = Muted)
+                Text("VPN  /  " + BuildConfig.VERSION_NAME, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = Muted)
             }
             Segments(listOf("Подключиться", "Self-hosted"), model.tab, !busy) {
                 model.tab = it
