@@ -23,6 +23,7 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
@@ -61,10 +62,35 @@ import com.journeyapps.barcodescanner.CaptureActivity
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
-private val Paper = Color(0xFFF4F5EF)
 internal val Pine = Color(0xFF103B34)
 private val Lime = Color(0xFFD3F971)
-internal val Muted = Color(0xFF52635E)
+
+internal class Palette(
+    val background: Color, val text: Color, val muted: Color, val outline: Color,
+    val segmentTrack: Color, val segmentActive: Color, val messageBg: Color, val raised: Color,
+    val primary: Color
+)
+
+private val LightPalette = Palette(
+    background = Color(0xFFF4F5EF), text = Pine, muted = Color(0xFF52635E), outline = Color(0xFF8C9D95),
+    segmentTrack = Color(0xFFE1E7DE), segmentActive = Color.White, messageBg = Color(0xFFE3EDDA),
+    raised = Color.White, primary = Pine
+)
+
+private val DarkPalette = Palette(
+    background = Color(0xFF101B17), text = Color(0xFFE3EDE8), muted = Color(0xFF7E968C), outline = Color(0xFF3D5249),
+    segmentTrack = Color(0xFF1B2924), segmentActive = Color(0xFF33483F), messageBg = Color(0xFF20362D),
+    raised = Color(0xFF1C2B26), primary = Color(0xFF2E7D64)
+)
+
+internal val LocalPalette = compositionLocalOf { LightPalette }
+internal val Paper: Color @Composable get() = LocalPalette.current.background
+internal val Ink: Color @Composable get() = LocalPalette.current.text
+internal val Muted: Color @Composable get() = LocalPalette.current.muted
+private val SegmentTrack: Color @Composable get() = LocalPalette.current.segmentTrack
+private val SegmentActive: Color @Composable get() = LocalPalette.current.segmentActive
+private val MessageBg: Color @Composable get() = LocalPalette.current.messageBg
+internal val Raised: Color @Composable get() = LocalPalette.current.raised
 
 class QrActivity : CaptureActivity() {
     override fun onCreate(state: Bundle?) {
@@ -80,28 +106,34 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MaterialTheme(colorScheme = lightColorScheme(
-                primary = Pine, onPrimary = Color.White, background = Paper, surface = Paper,
-                onSurface = Pine, onBackground = Pine, outline = Color(0xFF8C9D95)
-            )) { Home(model) }
+            val dark = isSystemInDarkTheme()
+            val palette = if (dark) DarkPalette else LightPalette
+            val base = if (dark) darkColorScheme() else lightColorScheme()
+            MaterialTheme(colorScheme = base.copy(
+                primary = palette.primary, onPrimary = Color.White,
+                background = palette.background, surface = palette.raised,
+                onSurface = palette.text, onBackground = palette.text, outline = palette.outline
+            )) {
+                CompositionLocalProvider(LocalPalette provides palette) { Home(model) }
+            }
         }
     }
 }
 
 @Composable
 internal fun Segments(labels: List<String>, selected: Int, enabled: Boolean, choose: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color(0xFFE1E7DE)).padding(4.dp)) {
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(SegmentTrack).padding(4.dp)) {
         labels.forEachIndexed { index, label ->
             val active = index == selected
             Box(
                 Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
-                    .background(if (active) Color.White else Color.Transparent)
+                    .background(if (active) SegmentActive else Color.Transparent)
                     .selectable(active, enabled, Role.Tab) { choose(index) }
                     .heightIn(min = 48.dp).padding(horizontal = 5.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(label, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
-                    color = if (active) Pine else Muted)
+                    color = if (active) Ink else Muted)
             }
         }
     }
@@ -132,7 +164,7 @@ private fun Home(model: ClientModel) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Image(painterResource(R.drawable.ic_rdpi), null, Modifier.size(42.dp).clip(RoundedCornerShape(13.dp)))
-                Text("R-DPI", fontWeight = FontWeight.Black, fontSize = 29.sp, letterSpacing = (-1).sp, color = Pine)
+                Text("R-DPI", fontWeight = FontWeight.Black, fontSize = 29.sp, letterSpacing = (-1).sp, color = Ink)
                 Spacer(Modifier.weight(1f))
                 Text("VPN  /  " + BuildConfig.VERSION_NAME, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = Muted)
             }
@@ -142,8 +174,8 @@ private fun Home(model: ClientModel) {
                 model.message = ""
             }
             if (model.message.isNotEmpty()) {
-                Text(model.message, color = Pine, modifier = Modifier.fillMaxWidth()
-                    .background(Color(0xFFE3EDDA), RoundedCornerShape(14.dp)).padding(14.dp))
+                Text(model.message, color = Ink, modifier = Modifier.fillMaxWidth()
+                    .background(MessageBg, RoundedCornerShape(14.dp)).padding(14.dp))
             }
             if (model.tab == 0) Connection(model, status) { sensitive = it }
             else SetupForm(model, status.active)

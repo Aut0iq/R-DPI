@@ -51,7 +51,7 @@ private fun Field(
 
 @Composable
 private fun Target(title: String, fields: ServerFields) {
-    Surface(shape = RoundedCornerShape(22.dp), color = Color.White) {
+    Surface(shape = RoundedCornerShape(22.dp), color = Raised) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
