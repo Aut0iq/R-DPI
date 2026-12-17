@@ -1,0 +1,6 @@
+data = open('/root/mask.pcap', 'rb').read()
+hs = data.find(bytes([0x16, 0x03, 0x01]))
+app = data.find(bytes([0x17, 0x03, 0x03]))
+print('clienthello-record at:', hs)
+print('appdata-record at:', app)
+print('PASS wire shape' if hs >= 0 or app >= 0 else 'FAIL no TLS records found')
