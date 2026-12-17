@@ -1,7 +1,7 @@
 [package]
 name = "r-dpi"
 version = "0.2.0"
-description = "R-DPI (Retarded-DPI): a two-hop UDP VPN for Linux"
+description = "R-DPI (Retarded-DPI): a two-hop VPN for Linux"
 edition = "2024"
 rust-version = "1.87"
 publish = false

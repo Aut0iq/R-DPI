@@ -24,6 +24,33 @@ impl Pipe {
     pub fn new(stream: TcpStream) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
+        // Keepalive, or silently dropped connections (middlebox state expiry)
+        // stay zombie-invisible for the whole retransmit timeout.
+        let fd = stream.as_raw_fd();
+        for (opt, val) in [
+            (libc::TCP_KEEPIDLE, 30i32),
+            (libc::TCP_KEEPINTVL, 10),
+            (libc::TCP_KEEPCNT, 3),
+        ] {
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    opt,
+                    &val as *const i32 as _,
+                    std::mem::size_of::<i32>() as _,
+                )
+            };
+        }
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &1i32 as *const i32 as _,
+                std::mem::size_of::<i32>() as _,
+            )
+        };
         Ok(Self {
             stream,
             input: VecDeque::new(),

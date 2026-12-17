@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use rdpi::{node, session, tcpnode, tun};
 
 const USAGE: &str = "\
-R-DPI (Retarded-DPI) - Linux UDP VPN
+R-DPI (Retarded-DPI) - Linux cascade VPN
 
 proto init NEW_PRIVATE_DIRECTORY
 proto r R_KEY LISTEN_IP:PORT X_IP:PORT
