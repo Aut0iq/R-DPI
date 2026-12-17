@@ -110,7 +110,7 @@ fun SetupForm(model: ClientModel, active: Boolean) {
             color = Muted, style = MaterialTheme.typography.bodyMedium)
     }
     var maskMode by remember { mutableStateOf(0) }
-    var cover by remember { mutableStateOf("www.microsoft.com") }
+    var cover by remember { mutableStateOf("invocation.ru") }
     Text("Маскировка TCP-транспорта", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
     Segments(listOf("Выкл", "Форма TLS", "TLS + зонды"), maskMode, true) { maskMode = it }
     if (maskMode > 0) {
