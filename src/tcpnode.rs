@@ -13,7 +13,10 @@ use crate::tun::Tun;
 use crate::wire::{Channel, Kind};
 
 const IDLE: Duration = Duration::from_secs(75);
-const PENDING: Duration = Duration::from_secs(20);
+// An unanswered handshake means the upstream is a zombie: the round trip to
+// X costs milliseconds, and client retries otherwise refresh this stage
+// forever while reusing the dead pipe.
+const PENDING: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(250);
 const LIFETIME_CLIENT: Duration = Duration::from_secs(3300);
 const LIFETIME_SERVER: Duration = Duration::from_secs(3600);
@@ -312,6 +315,8 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
         up.ensure();
         match &stage {
             Stage::WaitExit { since, .. } if since.elapsed() >= PENDING => {
+                eprintln!("R: handshake unanswered; dropping upstream");
+                up.pipe = None;
                 stage = Stage::Idle;
             }
             Stage::Active(link) if link.expired() => {
