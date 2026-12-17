@@ -120,9 +120,10 @@ pub struct TcpCfg {
 
 impl TcpCfg {
     pub fn shape(&self, server: bool) -> Shape {
-        match &self.tls {
-            Some(sni) => Shape::Tls { sni: sni.clone(), server },
-            None => Shape::Raw,
+        match (&self.tls, server) {
+            (Some(sni), true) => Shape::Detect { sni: sni.clone() },
+            (Some(sni), false) => Shape::Tls { sni: sni.clone(), server },
+            (None, _) => Shape::Raw,
         }
     }
 }

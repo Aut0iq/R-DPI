@@ -312,13 +312,25 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
     }
     if (!importing && saved != null) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Segments(listOf("UDP", "TCP"), if (saved.tcp) 1 else 0, !status.active) { choice ->
-                val tcp = choice == 1
-                if (tcp != saved.tcp) model.save(saved.transport(tcp)) {}
+            val form = if (!saved.tcp) 0 else if (saved.mask == null) 1 else 2
+            Segments(listOf("UDP", "TCP", "TCP·TLS"), form, !status.active) { choice ->
+                if (choice != form) {
+                    val updated = when (choice) {
+                        0 -> Profile(saved.entry, saved.port, saved.address, saved.key, false, null)
+                        1 -> Profile(saved.entry, saved.port, saved.address, saved.key, true, null)
+                        else -> Profile(saved.entry, saved.port, saved.address, saved.key, true,
+                            saved.mask ?: "invocation.ru")
+                    }
+                    model.save(updated) {}
+                }
             }
             Text(
                 if (status.active) "Транспорт переключается при отключённом VPN."
-                else "TCP помогает, где оператор или сеть задушили UDP.",
+                else when (form) {
+                    0 -> "UDP — самый быстрый, но некоторые сети его душат."
+                    1 -> "TCP — проходит там, где UDP задушен, но виден как шум."
+                    else -> "TCP в форме TLS 1.3 — для сетей с агрессивным DPI. Чужие зонды сервер проксирует на сайт прикрытия."
+                },
                 color = Muted, style = MaterialTheme.typography.bodyMedium
             )
         }

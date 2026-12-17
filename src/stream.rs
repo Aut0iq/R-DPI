@@ -17,6 +17,10 @@ pub enum Shape {
     // TLS 1.3 outer shape; server side answers the fake hello only after the
     // first client bytes arrive, like a real TLS server would.
     Tls { sni: String, server: bool },
+    // Server-side autodetect: TLS records start 16 03, noise frames start
+    // with a big-endian length whose first byte is 0x00. Decided once on the
+    // first bytes, then behaves as the detected shape for the connection.
+    Detect { sni: String },
 }
 
 pub struct Pipe {
@@ -28,6 +32,7 @@ pub struct Pipe {
     skip: usize,
     hello_pending: bool,
     tap: Option<Vec<u8>>,
+    detect: Option<String>,
 }
 
 fn interrupted(error: &io::Error) -> bool {
@@ -78,7 +83,11 @@ impl Pipe {
             skip: 0,
             hello_pending: false,
             tap: None,
+            detect: None,
         };
+        if let Shape::Detect { sni } = shape.clone() {
+            pipe.detect = Some(sni);
+        }
         if let Shape::Tls { sni, server } = shape {
             if server {
                 pipe.skip = shape::CLIENT_HELLO_LEN;
@@ -164,7 +173,7 @@ impl Pipe {
                             tap.truncate(16384);
                         }
                     }
-                    if self.shape.is_some() {
+                    if self.shape.is_some() || self.detect.is_some() {
                         self.raw.extend(&buf[..n]);
                     } else {
                         self.input.extend(&buf[..n]);
@@ -173,6 +182,17 @@ impl Pipe {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if interrupted(&e) => continue,
                 Err(e) => return Err(e),
+            }
+        }
+        if self.detect.is_some() && self.raw.len() >= 2 {
+            let sni = self.detect.take().unwrap();
+            if self.raw[0] == 0x16 && self.raw[1] == 0x03 {
+                self.shape = Some((sni, true));
+                self.skip = shape::CLIENT_HELLO_LEN;
+                self.hello_pending = true;
+            } else {
+                let rest: Vec<u8> = self.raw.drain(..).collect();
+                self.input.extend(rest);
             }
         }
         if self.shape.is_some() {
@@ -268,6 +288,31 @@ mod tests {
         s.queue(b"reply-frame", true);
         let got = pump(&mut s, &mut c);
         assert_eq!(got, vec![b"reply-frame".to_vec()]);
+    }
+
+    #[test]
+    fn detect_accepts_tls_client() {
+        let (mut c, mut s) = pair(
+            Shape::Tls { sni: "example.com".into(), server: false },
+            Shape::Detect { sni: "example.com".into() },
+        );
+        c.queue(b"shaped-frame", true);
+        let got = pump(&mut c, &mut s);
+        assert_eq!(got, vec![b"shaped-frame".to_vec()]);
+        s.queue(b"shaped-reply", true);
+        let got = pump(&mut s, &mut c);
+        assert_eq!(got, vec![b"shaped-reply".to_vec()]);
+    }
+
+    #[test]
+    fn detect_accepts_raw_client() {
+        let (mut c, mut s) = pair(Shape::Raw, Shape::Detect { sni: "example.com".into() });
+        c.queue(b"raw-frame", true);
+        let got = pump(&mut c, &mut s);
+        assert_eq!(got, vec![b"raw-frame".to_vec()]);
+        s.queue(b"raw-reply", true);
+        let got = pump(&mut s, &mut c);
+        assert_eq!(got, vec![b"raw-reply".to_vec()]);
     }
 
     #[test]
