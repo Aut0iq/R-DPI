@@ -253,6 +253,13 @@ pub fn client(remote: SocketAddr, tun: Tun, keys: Keys) -> io::Result<()> {
 
 enum Stage {
     Idle,
+    WaitUpstream {
+        conn: Pipe,
+        front_ex: Box<Exchange>,
+        back_ex: Box<Exchange>,
+        b1: Vec<u8>,
+        since: Instant,
+    },
     WaitExit {
         conn: Pipe,
         front_ex: Box<Exchange>,
@@ -319,12 +326,41 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
                 up.pipe = None;
                 stage = Stage::Idle;
             }
+            Stage::WaitUpstream { since, .. } if since.elapsed() >= PENDING => {
+                stage = Stage::Idle;
+            }
             Stage::Active(link) if link.expired() => {
                 stage = Stage::Idle;
             }
             _ => {}
         }
+        // X accepts handshakes only on brand-new connections, so each client
+        // hello forces a fresh upstream pipe; forward b1 once it is up.
+        if matches!(stage, Stage::WaitUpstream { .. }) && up.pipe.is_some() {
+            let taken = std::mem::replace(&mut stage, Stage::Idle);
+            if let Stage::WaitUpstream {
+                conn,
+                front_ex,
+                back_ex,
+                b1,
+                since,
+            } = taken
+            {
+                if let Some(pipe) = &mut up.pipe {
+                    pipe.queue(&b1, true);
+                    let _ = pipe.flush();
+                }
+                eprintln!("R: handshake started");
+                stage = Stage::WaitExit {
+                    conn,
+                    front_ex,
+                    back_ex,
+                    since,
+                };
+            }
+        }
         let (conn_fd, conn_write) = match &stage {
+            Stage::WaitUpstream { conn, .. } => (conn.fd(), conn.writable()),
             Stage::WaitExit { conn, .. } => (conn.fd(), conn.writable()),
             Stage::Active(link) => (link.conn.fd(), link.conn.writable()),
             Stage::Idle => (-1, false),
@@ -376,23 +412,20 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
                             .initiate(&child)
                             .map(|(back_ex, b1)| (front_ex, back_ex, b1))
                     });
-                match (hello, up.pipe.is_some()) {
-                    (Some((front_ex, back_ex, b1)), true) => {
+                match hello {
+                    Some((front_ex, back_ex, b1)) => {
                         if let Some(conn) = fresh.take() {
-                            if let Some(pipe) = &mut up.pipe {
-                                pipe.queue(&b1, true);
-                                let _ = pipe.flush();
-                            }
-                            eprintln!("R: handshake started");
-                            stage = Stage::WaitExit {
+                            up.pipe = None;
+                            stage = Stage::WaitUpstream {
                                 conn,
                                 front_ex: Box::new(front_ex),
                                 back_ex: Box::new(back_ex),
+                                b1,
                                 since: Instant::now(),
                             };
                         }
                     }
-                    _ => {
+                    None => {
                         fresh = None;
                     }
                 }
@@ -461,7 +494,7 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
                         }
                         Stage::Active(link)
                     }
-                    Stage::Idle => Stage::Idle,
+                    other => other,
                 };
             }
         }
@@ -469,7 +502,9 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
         // 4. Client connection: flushes and relay data upstream.
         if fds[2].revents & libc::POLLOUT != 0 {
             let broken = match &mut stage {
-                Stage::WaitExit { conn, .. } => conn.flush().is_err(),
+                Stage::WaitUpstream { conn, .. } | Stage::WaitExit { conn, .. } => {
+                    conn.flush().is_err()
+                }
                 Stage::Active(link) => link.conn.flush().is_err(),
                 Stage::Idle => false,
             };
@@ -481,7 +516,9 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
         if fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let mut frames = Vec::new();
             let broken = match &mut stage {
-                Stage::WaitExit { conn, .. } => conn.receive(&mut frames).is_err(),
+                Stage::WaitUpstream { conn, .. } | Stage::WaitExit { conn, .. } => {
+                    conn.receive(&mut frames).is_err()
+                }
                 Stage::Active(link) => link.conn.receive(&mut frames).is_err(),
                 Stage::Idle => false,
             };
