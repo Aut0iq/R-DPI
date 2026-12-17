@@ -4,19 +4,16 @@ set -eu
 if [ "${1-}" != "--isolated" ]; then
     script=$(realpath "$0")
     binary=$(realpath "${1:-$(dirname "$script")/../dist/proto-linux-amd64}")
+    shift 2>/dev/null || true
     exec unshare --user --map-root-user --net --mount --pid --fork --mount-proc \
-        sh "$script" --isolated "$binary" "${2-}"
+        sh "$script" --isolated "$binary" "$@"
 fi
 
 # Never run network setup in the caller's namespaces. PID 1 owns all test processes.
 [ "$$" = 1 ] && [ "$(ip -o link show | wc -l)" = 1 ] || exit 1
 bin=$2
 root=$(dirname "$(dirname "$(realpath "$0")")")
-case "$3" in
-    "") set -- ;;
-    --reliable) set -- --reliable ;;
-    *) exit 2 ;;
-esac
+shift 2 || true
 mount -t tmpfs -o mode=0755 tmpfs /run
 mkdir /run/netns
 "$bin" init /run/keys
@@ -49,7 +46,7 @@ ip netns exec x sysctl -qw net.ipv4.ip_forward=1
 ip netns exec x nft -f "$root/linux/exit.nft"
 
 ip netns exec x "$bin" x /run/keys/x.key 10.2.0.2:41002 proto0 10.77.0.2 "$@" &
-ip netns exec r "$bin" r /run/keys/r.key 10.1.0.1:41001 10.2.0.2:41002 &
+ip netns exec r "$bin" r /run/keys/r.key 10.1.0.1:41001 10.2.0.2:41002 "$@" &
 ip netns exec c "$bin" c /run/keys/c.key 10.1.0.1:41001 proto0 10.77.0.2 "$@" &
 
 # The target has no default route and cannot reach C except through SNAT on X.

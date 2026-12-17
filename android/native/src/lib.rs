@@ -4,9 +4,9 @@ use std::net::{Ipv4Addr, TcpStream, UdpSocket};
 use std::os::fd::{BorrowedFd, OwnedFd};
 
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JObject};
+use jni::objects::{JByteArray, JObject, JString};
 use jni::sys::jint;
-use rdpi::{node::Client, session, tcpnode::StreamClient, tun::Tun};
+use rdpi::{node::Client, session, tcpnode::{StreamClient, TcpCfg}, tun::Tun};
 use zeroize::Zeroizing;
 
 fn duplicate(fd: jint) -> io::Result<OwnedFd> {
@@ -24,6 +24,7 @@ pub extern "system" fn Java_app_rdpi_NativeClient_run(
     address: jint,
     key: JByteArray,
     tcp: jint,
+    sni: JString,
 ) -> jint {
     if tun < 0 || transport < 0 || cancel < 0 {
         return -1;
@@ -41,8 +42,12 @@ pub extern "system" fn Java_app_rdpi_NativeClient_run(
     let Ok(tun) = Tun::attached(File::from(tun), Ipv4Addr::from(address as u32)) else {
         return -1;
     };
+    let cfg = match env.get_string(&sni) {
+        Ok(s) if !s.is_empty() => TcpCfg { tls: Some(s.into()), cover: None },
+        _ => TcpCfg::default(),
+    };
     let result = if tcp != 0 {
-        StreamClient::new(keys).run_once(TcpStream::from(socket), &tun, Some(cancel), || {
+        StreamClient::new(keys, cfg).run_once(TcpStream::from(socket), &tun, Some(cancel), || {
             let _ = env.call_method(&receiver, "onReady", "()V", &[]);
         })
     } else {

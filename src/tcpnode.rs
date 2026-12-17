@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::session::{CLOCK_SKEW, Exchange, Keys};
-use crate::stream::Pipe;
+use crate::stream::{Pipe, Shape};
 use crate::transport::Transport;
 use crate::tun::Tun;
 use crate::wire::{Channel, Kind};
@@ -110,6 +110,61 @@ impl End {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct TcpCfg {
+    // TLS 1.3 outer shape with this cover SNI when set.
+    pub tls: Option<String>,
+    // Probe relay target host:port for connections that never authenticate.
+    pub cover: Option<String>,
+}
+
+impl TcpCfg {
+    pub fn shape(&self, server: bool) -> Shape {
+        match &self.tls {
+            Some(sni) => Shape::Tls { sni: sni.clone(), server },
+            None => Shape::Raw,
+        }
+    }
+}
+
+
+// Probe relay: a connection that never authenticates is spliced to the cover
+// site, so active probes meet a real TLS server. Runs in its own thread; the
+// cascade never sees cover traffic.
+fn cover_relay(pipe: Pipe, target: &str) {
+    let target = target.to_string();
+    std::thread::spawn(move || {
+        let _ = cover_relay_inner(pipe, target);
+    });
+}
+
+fn cover_relay_inner(mut pipe: Pipe, target: String) -> io::Result<()> {
+    use std::io::Write;
+    use std::net::ToSocketAddrs;
+    let tapped = pipe.take_tap();
+    let mut stream = pipe.into_stream();
+    stream.set_nonblocking(false)?;
+    let addr = target
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::other("cover target does not resolve"))?;
+    let mut up = TcpStream::connect_timeout(&addr, Duration::from_secs(6))?;
+    up.write_all(&tapped)?;
+    let mut down_read = up.try_clone()?;
+    let mut down_write = stream.try_clone()?;
+    let shutdown = stream.try_clone()?;
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut down_read, &mut down_write);
+        let _ = shutdown.shutdown(std::net::Shutdown::Both);
+    });
+    let _ = io::copy(&mut stream, &mut up);
+    Ok(())
+}
+
+// Fresh connections get this long to produce a valid hello; a browser or
+// scanner that never does gets relayed to the cover or dropped.
+const FRESH_TTL: Duration = Duration::from_secs(5);
+
 fn dial_tcp(pipe: &mut Pipe, keys: &Keys, cancel: Option<RawFd>) -> io::Result<Option<End>> {
     let (mut e, e1) = keys
         .back
@@ -154,11 +209,12 @@ fn dial_tcp(pipe: &mut Pipe, keys: &Keys, cancel: Option<RawFd>) -> io::Result<O
 
 pub struct StreamClient {
     keys: Keys,
+    cfg: TcpCfg,
 }
 
 impl StreamClient {
-    pub fn new(keys: Keys) -> Self {
-        Self { keys }
+    pub fn new(keys: Keys, cfg: TcpCfg) -> Self {
+        Self { keys, cfg }
     }
 
     // One TCP connection lifecycle: dial, then forward until loss or expiry.
@@ -170,7 +226,7 @@ impl StreamClient {
         cancel: Option<RawFd>,
         ready: impl FnOnce(),
     ) -> io::Result<()> {
-        let mut pipe = Pipe::new(stream)?;
+        let mut pipe = Pipe::shaped(stream, self.cfg.shape(false))?;
         let Some(mut end) = dial_tcp(&mut pipe, &self.keys, cancel)? else {
             return Err(timeout());
         };
@@ -222,8 +278,8 @@ impl StreamClient {
     }
 }
 
-pub fn client(remote: SocketAddr, tun: Tun, keys: Keys) -> io::Result<()> {
-    let client = StreamClient::new(keys);
+pub fn client(remote: SocketAddr, tun: Tun, keys: Keys, cfg: TcpCfg) -> io::Result<()> {
+    let client = StreamClient::new(keys, cfg);
     loop {
         let result = TcpStream::connect_timeout(&remote, Duration::from_secs(8))
             .and_then(|stream| {
@@ -289,6 +345,7 @@ struct Upstream {
     pipe: Option<Pipe>,
     retry_at: Instant,
     remote: SocketAddr,
+    shape: Shape,
 }
 
 impl Upstream {
@@ -297,7 +354,7 @@ impl Upstream {
             return;
         }
         if let Ok(stream) = TcpStream::connect_timeout(&self.remote, Duration::from_secs(3)) {
-            if let Ok(pipe) = Pipe::new(stream) {
+            if let Ok(pipe) = Pipe::shaped(stream, self.shape.clone()) {
                 eprintln!("R: upstream connected");
                 self.pipe = Some(pipe);
                 return;
@@ -307,7 +364,7 @@ impl Upstream {
     }
 }
 
-pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
+pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys, cfg: TcpCfg) -> io::Result<()> {
     let listener = TcpListener::bind(bind)?;
     listener.set_nonblocking(true)?;
     eprintln!("listening on {bind} (tcp)");
@@ -315,11 +372,20 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
         pipe: None,
         retry_at: Instant::now(),
         remote: exit,
+        shape: cfg.shape(false),
     };
     let mut stage = Stage::Idle;
-    let mut fresh: Option<Pipe> = None;
+    let mut fresh: Option<(Pipe, Instant)> = None;
     loop {
         up.ensure();
+        if let Some((_, since)) = &fresh {
+            if since.elapsed() >= FRESH_TTL {
+                match (fresh.take(), &cfg.cover) {
+                    (Some((pipe, _)), Some(target)) => cover_relay(pipe, target),
+                    _ => {}
+                }
+            }
+        }
         match &stage {
             Stage::WaitExit { since, .. } if since.elapsed() >= PENDING => {
                 eprintln!("R: handshake unanswered; dropping upstream");
@@ -370,7 +436,7 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
             None => (-1, false),
         };
         let (fresh_fd, fresh_write) = match &fresh {
-            Some(pipe) => (pipe.fd(), pipe.writable()),
+            Some((pipe, _)) => (pipe.fd(), pipe.writable()),
             None => (-1, false),
         };
         let mut fds = [
@@ -384,8 +450,11 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
         if fds[0].revents & libc::POLLIN != 0 {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if let Ok(pipe) = Pipe::new(stream) {
-                        fresh = Some(pipe);
+                    if let Ok(mut pipe) = Pipe::shaped(stream, cfg.shape(true)) {
+                        if cfg.cover.is_some() {
+                            pipe.enable_tap();
+                        }
+                        fresh = Some((pipe, Instant::now()));
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -398,11 +467,14 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
         if fds[3].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let mut frames = Vec::new();
             let broken = match &mut fresh {
-                Some(pipe) => pipe.receive(&mut frames).is_err(),
+                Some((pipe, _)) => pipe.receive(&mut frames).is_err(),
                 None => false,
             };
             if broken {
-                fresh = None;
+                match (fresh.take(), &cfg.cover) {
+                    (Some((pipe, _)), Some(target)) => cover_relay(pipe, target),
+                    _ => {}
+                }
             } else if let Some(frame) = frames.into_iter().next() {
                 let hello = keys
                     .front
@@ -414,7 +486,7 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
                     });
                 match hello {
                     Some((front_ex, back_ex, b1)) => {
-                        if let Some(conn) = fresh.take() {
+                        if let Some((conn, _)) = fresh.take() {
                             up.pipe = None;
                             stage = Stage::WaitUpstream {
                                 conn,
@@ -426,7 +498,10 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
                         }
                     }
                     None => {
-                        fresh = None;
+                        match (fresh.take(), &cfg.cover) {
+                            (Some((pipe, _)), Some(target)) => cover_relay(pipe, target),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -552,14 +627,22 @@ struct XLink {
     end: End,
 }
 
-pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys) -> io::Result<()> {
+pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys, cfg: TcpCfg) -> io::Result<()> {
     let listener = TcpListener::bind(bind)?;
     listener.set_nonblocking(true)?;
     eprintln!("listening on {bind} (tcp)");
     let mut stage = XStage::Idle;
-    let mut fresh: Option<Pipe> = None;
+    let mut fresh: Option<(Pipe, Instant)> = None;
     let mut seen: VecDeque<(Instant, [u8; 32])> = VecDeque::new();
     loop {
+        if let Some((_, since)) = &fresh {
+            if since.elapsed() >= FRESH_TTL {
+                match (fresh.take(), &cfg.cover) {
+                    (Some((pipe, _)), Some(target)) => cover_relay(pipe, target),
+                    _ => {}
+                }
+            }
+        }
         if let XStage::Active(link) = &stage {
             if link.end.expired(false) {
                 stage = XStage::Idle;
@@ -570,7 +653,7 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys) -> io::Result<()> {
             XStage::Idle => (-1, false),
         };
         let (fresh_fd, fresh_write) = match &fresh {
-            Some(pipe) => (pipe.fd(), pipe.writable()),
+            Some((pipe, _)) => (pipe.fd(), pipe.writable()),
             None => (-1, false),
         };
         let tun_fd = match &stage {
@@ -592,8 +675,11 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys) -> io::Result<()> {
         if fds[0].revents & libc::POLLIN != 0 {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if let Ok(pipe) = Pipe::new(stream) {
-                        fresh = Some(pipe);
+                    if let Ok(mut pipe) = Pipe::shaped(stream, cfg.shape(true)) {
+                        if cfg.cover.is_some() {
+                            pipe.enable_tap();
+                        }
+                        fresh = Some((pipe, Instant::now()));
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -604,15 +690,18 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys) -> io::Result<()> {
         if fds[3].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let mut frames = Vec::new();
             let broken = match &mut fresh {
-                Some(pipe) => pipe.receive(&mut frames).is_err(),
+                Some((pipe, _)) => pipe.receive(&mut frames).is_err(),
                 None => false,
             };
             if broken {
-                fresh = None;
+                match (fresh.take(), &cfg.cover) {
+                    (Some((pipe, _)), Some(target)) => cover_relay(pipe, target),
+                    _ => {}
+                }
             } else if !frames.is_empty() {
                 match handshake_x(&frames, &keys, &mut seen) {
                     Some((conn_front, end, reply)) => {
-                        if let Some(mut pipe) = fresh.take() {
+                        if let Some((mut pipe, _)) = fresh.take() {
                             pipe.queue(&reply, true);
                             let _ = pipe.flush();
                             eprintln!("session established (tcp)");
@@ -628,7 +717,10 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys) -> io::Result<()> {
                         }
                     }
                     None => {
-                        fresh = None;
+                        match (fresh.take(), &cfg.cover) {
+                            (Some((pipe, _)), Some(target)) => cover_relay(pipe, target),
+                            _ => {}
+                        }
                     }
                 }
             }

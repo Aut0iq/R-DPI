@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 
+use crate::shape;
 use crate::wire::MAX_WIRE;
 
 // Pending outbound bytes above this cap make the pipe drop new data frames.
@@ -10,10 +11,23 @@ use crate::wire::MAX_WIRE;
 // slow link turns excess into loss instead of unbounded queueing delay.
 pub const CAP: usize = 256 * 1024;
 
+#[derive(Clone)]
+pub enum Shape {
+    Raw,
+    // TLS 1.3 outer shape; server side answers the fake hello only after the
+    // first client bytes arrive, like a real TLS server would.
+    Tls { sni: String, server: bool },
+}
+
 pub struct Pipe {
     stream: TcpStream,
     input: VecDeque<u8>,
     output: VecDeque<u8>,
+    raw: VecDeque<u8>,
+    shape: Option<(String, bool)>,
+    skip: usize,
+    hello_pending: bool,
+    tap: Option<Vec<u8>>,
 }
 
 fn interrupted(error: &io::Error) -> bool {
@@ -22,6 +36,10 @@ fn interrupted(error: &io::Error) -> bool {
 
 impl Pipe {
     pub fn new(stream: TcpStream) -> io::Result<Self> {
+        Self::shaped(stream, Shape::Raw)
+    }
+
+    pub fn shaped(stream: TcpStream, shape: Shape) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
         // Keepalive, or silently dropped connections (middlebox state expiry)
@@ -51,15 +69,46 @@ impl Pipe {
                 std::mem::size_of::<i32>() as _,
             )
         };
-        Ok(Self {
+        let mut pipe = Self {
             stream,
             input: VecDeque::new(),
             output: VecDeque::new(),
-        })
+            raw: VecDeque::new(),
+            shape: None,
+            skip: 0,
+            hello_pending: false,
+            tap: None,
+        };
+        if let Shape::Tls { sni, server } = shape {
+            if server {
+                pipe.skip = shape::CLIENT_HELLO_LEN;
+                pipe.hello_pending = true;
+            } else {
+                pipe.skip = shape::SERVER_HELLO_LEN;
+                let hello = shape::client_hello(&sni);
+                pipe.output.extend(hello);
+            }
+            pipe.shape = Some((sni, server));
+        }
+        Ok(pipe)
     }
 
     pub fn fd(&self) -> RawFd {
         self.stream.as_raw_fd()
+    }
+
+    // Exact wire bytes received so far, capped; the probe relay replays them
+    // to the cover site so the splice starts mid-conversation correctly.
+    pub fn enable_tap(&mut self) {
+        self.tap = Some(Vec::new());
+    }
+
+    pub fn take_tap(&mut self) -> Vec<u8> {
+        self.tap.take().unwrap_or_default()
+    }
+
+    pub fn into_stream(self) -> TcpStream {
+        self.stream
     }
 
     pub fn writable(&self) -> bool {
@@ -69,8 +118,14 @@ impl Pipe {
     // Returns false when the frame was dropped because the queue is full.
     pub fn queue(&mut self, frame: &[u8], force: bool) -> bool {
         let len = frame.len() as u16;
-        if !force && self.output.len() + frame.len() + 2 > CAP {
+        let wrapped = if self.shape.is_some() { 5 } else { 0 };
+        if !force && self.output.len() + frame.len() + 2 + wrapped > CAP {
             return false;
+        }
+        if self.shape.is_some() {
+            let payload_len = len + 2;
+            self.output.extend([0x17, 0x03, 0x03]);
+            self.output.extend(payload_len.to_be_bytes());
         }
         self.output.extend(len.to_be_bytes());
         self.output.extend(frame.iter().copied());
@@ -95,16 +150,41 @@ impl Pipe {
     // A clean close or any socket error is fatal to the circuit.
     pub fn receive(&mut self, out: &mut Vec<Vec<u8>>) -> io::Result<()> {
         let mut buf = [0u8; 64 * 1024];
+        let mut got = 0usize;
         loop {
             match self.stream.read(&mut buf) {
                 Ok(0) => {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "pipe closed"));
                 }
-                Ok(n) => self.input.extend(&buf[..n]),
+                Ok(n) => {
+                    got += n;
+                    if let Some(tap) = &mut self.tap {
+                        if tap.len() < 16384 {
+                            tap.extend(&buf[..n]);
+                            tap.truncate(16384);
+                        }
+                    }
+                    if self.shape.is_some() {
+                        self.raw.extend(&buf[..n]);
+                    } else {
+                        self.input.extend(&buf[..n]);
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if interrupted(&e) => continue,
                 Err(e) => return Err(e),
             }
+        }
+        if self.shape.is_some() {
+            // a real TLS server answers only after the client speaks first
+            if self.hello_pending && got > 0 {
+                self.hello_pending = false;
+                let hello = shape::server_hello();
+                let mut merged: VecDeque<u8> = hello.into_iter().collect();
+                merged.append(&mut self.output);
+                self.output = merged;
+            }
+            self.deframe()?;
         }
         loop {
             if self.input.len() < 2 {
@@ -122,5 +202,93 @@ impl Pipe {
             out.push(frame);
         }
         Ok(())
+    }
+
+    // Moves raw wire bytes through the fake-hello skip and the TLS record
+    // layer into the frame buffer.
+    fn deframe(&mut self) -> io::Result<()> {
+        if self.skip > 0 {
+            let n = self.skip.min(self.raw.len());
+            drop(self.raw.drain(..n));
+            self.skip -= n;
+            if self.skip > 0 {
+                return Ok(());
+            }
+        }
+        loop {
+            if self.raw.len() < 5 {
+                return Ok(());
+            }
+            let header: [u8; 5] = self.raw.iter().take(5).copied().collect::<Vec<u8>>().try_into().map_err(|_| io::Error::other("short header"))?;
+            let len = shape::valid_record_header(&header)?;
+            if self.raw.len() < 5 + len {
+                return Ok(());
+            }
+            drop(self.raw.drain(..5));
+            let payload: Vec<u8> = self.raw.drain(..len).collect();
+            self.input.extend(payload);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn pair(shape_c: Shape, shape_s: Shape) -> (Pipe, Pipe) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (
+            Pipe::shaped(client, shape_c).unwrap(),
+            Pipe::shaped(server, shape_s).unwrap(),
+        )
+    }
+
+    fn pump(a: &mut Pipe, b: &mut Pipe) -> Vec<Vec<u8>> {
+        a.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut out = Vec::new();
+        b.receive(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn shaped_roundtrip() {
+        let (mut c, mut s) = pair(
+            Shape::Tls { sni: "www.microsoft.com".into(), server: false },
+            Shape::Tls { sni: "www.microsoft.com".into(), server: true },
+        );
+        c.queue(b"hello-frame", true);
+        let got = pump(&mut c, &mut s);
+        assert_eq!(got, vec![b"hello-frame".to_vec()]);
+
+        s.queue(b"reply-frame", true);
+        let got = pump(&mut s, &mut c);
+        assert_eq!(got, vec![b"reply-frame".to_vec()]);
+    }
+
+    #[test]
+    fn shaped_stream_looks_like_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let mut c = Pipe::shaped(
+            client,
+            Shape::Tls { sni: "example.com".into(), server: false },
+        )
+        .unwrap();
+        c.queue(b"x", true);
+        c.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        server.set_nonblocking(false).unwrap();
+        let mut buf = [0u8; 9];
+        use std::io::Read;
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(buf[0], 0x16); // handshake record first
+        assert_eq!(&buf[1..3], &[0x03, 0x01]);
     }
 }
