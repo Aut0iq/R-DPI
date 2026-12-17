@@ -8,6 +8,13 @@ units=/etc/systemd/system
 action=${1:-}
 role=${2:-}
 peer=${3:-}
+mask=${4:-}
+cover=${5:-}
+case "$mask" in ''|tls|probe) ;; *) exit 40 ;; esac
+if [ "$mask" != "" ]; then
+    case "$cover" in *[!a-z0-9.-]*|'') exit 40 ;; esac
+    [ "${#cover}" -le 253 ] || exit 40
+fi
 case "$action" in check|apply) ;; *) exit 40 ;; esac
 case "$role" in
     r) roles=r ;;
@@ -132,6 +139,13 @@ RemainAfterExit=yes
 UNIT
         chmod 0644 "$units/rdpi-net.service"
     fi
+    maskargs=""
+    if [ "$mask" != "" ]; then
+        maskargs=" --tls $cover"
+        if [ "$mask" = probe ]; then
+            maskargs="$maskargs --cover $cover:443"
+        fi
+    fi
     for part in $roles; do
         depends=""
         if [ "$part" = x ]; then
@@ -179,7 +193,7 @@ $depends
 [Service]
 User=rdpi
 Group=rdpi
-ExecStart=$base/proto $part $base/$part.key $tcpargs --tcp
+ExecStart=$base/proto $part $base/$part.key $tcpargs --tcp$maskargs
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

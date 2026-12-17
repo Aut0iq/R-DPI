@@ -23,7 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class NativeClient(private val ready: () -> Unit) {
     companion object { init { System.loadLibrary("rdpi_jni") } }
     fun onReady() = ready()
-    external fun run(tun: Int, transport: Int, cancel: Int, clientIp: Int, key: ByteArray, tcp: Int): Int
+    external fun run(tun: Int, transport: Int, cancel: Int, clientIp: Int, key: ByteArray, tcp: Int, sni: String): Int
 }
 
 enum class TunnelState(val label: String) {
@@ -121,8 +121,9 @@ class TunnelService : VpnService() {
         val native = NativeClient { update(TunnelState.UP) }
         // Each transport exits through its own tun at the server: the TCP exit
         // expects the client one /30 higher, matching install.sh (rdpi1).
-        val clientIp = if (profile.tcp) profile.clientIp + 0x100 else profile.clientIp
-        val clientAddress = if (profile.tcp) {
+        val tcpMode = profile.tcp || profile.mask != null
+        val clientIp = if (tcpMode) profile.clientIp + 0x100 else profile.clientIp
+        val clientAddress = if (tcpMode) {
             "${clientIp ushr 24}.${clientIp ushr 16 and 255}.${clientIp ushr 8 and 255}.${clientIp and 255}"
         } else profile.address
         val builder = Builder().setSession("R-DPI").setMtu(1280)
@@ -141,16 +142,16 @@ class TunnelService : VpnService() {
         requireNotNull(tun).use { device ->
             while (!stopped) {
                 val result = try {
-                    if (profile.tcp) {
+                    if (tcpMode) {
                         dialTcp(profile).use { transport ->
-                            native.run(device.fd, transport.fd, stopFd, clientIp, profile.key, 1)
+                            native.run(device.fd, transport.fd, stopFd, clientIp, profile.key, 1, profile.mask ?: "")
                         }
                     } else {
                         DatagramSocket(0).use { socket ->
                             check(protect(socket)) { "Cannot protect VPN transport" }
                             socket.connect(InetSocketAddress(profile.entry, profile.port))
                             ParcelFileDescriptor.fromDatagramSocket(socket).use { udp ->
-                                native.run(device.fd, udp.fd, stopFd, clientIp, profile.key, 0)
+                                native.run(device.fd, udp.fd, stopFd, clientIp, profile.key, 0, "")
                             }
                         }
                     }

@@ -88,7 +88,8 @@ internal class BundleFiles(val script: ByteArray, val binary: ByteArray, val fir
 
 internal class Transfer(
     private val role: String, private val peer: String, private val apply: Boolean,
-    files: BundleFiles, deployment: DeploymentKeys
+    files: BundleFiles, deployment: DeploymentKeys,
+    private val maskMode: Int = 0, private val cover: String = ""
 ) {
     init {
         require(role in setOf("r", "x", "both"))
@@ -118,7 +119,12 @@ internal class Transfer(
                 appendLine("head -c ${contents.size} > $name")
                 appendLine("[ \"\$(wc -c < $name)\" -eq ${contents.size} ] || exit 44")
             }
-            appendLine("/bin/sh ./install.sh ${if (apply) "apply" else "check"} $role $peer")
+            val maskArgs = when (maskMode) {
+                1 -> " tls $cover"
+                2 -> " probe $cover"
+                else -> ""
+            }
+            appendLine("/bin/sh ./install.sh ${if (apply) "apply" else "check"} $role $peer$maskArgs")
         }
         val prefix = if (sudo) "sudo -n -- " else ""
         return "$prefix/bin/sh -c '" + body.replace("'", "'\\''") + "'"
@@ -216,7 +222,7 @@ class Provisioner(
         }
     }
 
-    fun install(hosts: List<SshTarget>, token: String?): Profile {
+    fun install(hosts: List<SshTarget>, token: String?, maskMode: Int = 0, cover: String = ""): Profile {
         require(hosts.size in 1..2 && hosts.map { it.ip }.distinct().size == hosts.size)
         val files = installer(token)
         val sessions = mutableListOf<Session>()
@@ -240,10 +246,13 @@ class Provisioner(
                         }
                         val peer = if (hosts.size == 1) "127.0.0.1" else hosts[1 - i].ip
                         report("${if (apply) "Установка" else "Проверка"} · ${hosts[i].name}")
-                        execute(sessions[i], hosts[i], Transfer(role, peer, apply, files, keys))
+                        execute(sessions[i], hosts[i], Transfer(role, peer, apply, files, keys, maskMode, cover))
                     }
                 }
-                val profile = Profile(hosts[0].ip, 41001, "10.77.0.2", keys.role('c'))
+                val profile = Profile(
+                    hosts[0].ip, 41001, "10.77.0.2", keys.role('c'),
+                    tcp = maskMode > 0, mask = if (maskMode > 0) cover else null
+                )
                 vault.save(profile, deployment)
                 return profile
             } finally {

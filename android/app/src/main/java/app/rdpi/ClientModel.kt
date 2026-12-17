@@ -67,7 +67,7 @@ class ClientModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun install(hosts: List<SshTarget>, token: String?) {
+    fun install(hosts: List<SshTarget>, token: String?, maskMode: Int = 0, cover: String = "") {
         if (progress != null) return
         message = ""
         progress = "Подготовка установки"
@@ -77,7 +77,7 @@ class ClientModel(app: Application) : AndroidViewModel(app) {
                     if (closed) throw SetupError("Установка отменена.")
                     main.post { if (!closed) progress = stage }
                 }
-                profile = withContext(Dispatchers.IO) { installer.install(hosts, token) }
+                profile = withContext(Dispatchers.IO) { installer.install(hosts, token, maskMode, cover) }
                 tab = 0
                 message = "Установка завершена. Ключ сохранён на этом устройстве."
             } catch (e: SetupError) {

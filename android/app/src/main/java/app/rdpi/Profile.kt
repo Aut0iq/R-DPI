@@ -20,7 +20,10 @@ fun validateServer(text: String) {
     require(first in 1..223 && first != 127 && value ushr 16 != 0xa9fe)
 }
 
-class Profile(val entry: String, val port: Int, val address: String, val key: ByteArray, val tcp: Boolean = false) {
+class Profile(
+    val entry: String, val port: Int, val address: String, val key: ByteArray,
+    val tcp: Boolean = false, val mask: String? = null
+) {
     val clientIp = ipv4(address)
 
     init {
@@ -32,10 +35,13 @@ class Profile(val entry: String, val port: Int, val address: String, val key: By
         require((17..48).any { key[it] != 0.toByte() } && (49..80).any { key[it] != 0.toByte() })
     }
 
-    fun transport(value: Boolean) = Profile(entry, port, address, key, value)
+    fun transport(value: Boolean) = Profile(entry, port, address, key, value, mask)
 
     fun link(): String {
         val data = Base64.getUrlEncoder().withoutPadding().encodeToString(key)
+        if (mask != null) {
+            return "rdpi://v3/tls/$entry/$port/$address/$mask/$data"
+        }
         val mode = if (tcp) "tcp" else "udp"
         return "rdpi://v2/$mode/$entry/$port/$address/$data"
     }
@@ -43,10 +49,15 @@ class Profile(val entry: String, val port: Int, val address: String, val key: By
     companion object {
         private val formatV1 = Regex("""rdpi://v1/([0-9.]{7,15})/([1-9][0-9]{0,4})/([0-9.]{7,15})/([A-Za-z0-9_-]{108})""")
         private val formatV2 = Regex("""rdpi://v2/(udp|tcp)/([0-9.]{7,15})/([1-9][0-9]{0,4})/([0-9.]{7,15})/([A-Za-z0-9_-]{108})""")
+        private val formatV3 = Regex("""rdpi://v3/tls/([0-9.]{7,15})/([1-9][0-9]{0,4})/([0-9.]{7,15})/([a-z0-9.-]{4,253})/([A-Za-z0-9_-]{108})""")
 
         fun parse(input: String): Profile {
-            require(input.length <= 256)
+            require(input.length <= 512)
             val trimmed = input.trim()
+            formatV3.matchEntire(trimmed)?.let {
+                val (endpoint, port, client, sni, secret) = it.destructured
+                return Profile(endpoint, port.toInt(), client, Base64.getUrlDecoder().decode(secret), true, sni)
+            }
             formatV2.matchEntire(trimmed)?.let {
                 val (mode, endpoint, port, client, secret) = it.destructured
                 return Profile(endpoint, port.toInt(), client, Base64.getUrlDecoder().decode(secret), mode == "tcp")

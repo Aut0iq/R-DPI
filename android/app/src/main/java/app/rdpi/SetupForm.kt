@@ -109,9 +109,21 @@ fun SetupForm(model: ClientModel, active: Boolean) {
         Text("Будет использована копия установщика из APK. Доступ к GitHub не нужен.",
             color = Muted, style = MaterialTheme.typography.bodyMedium)
     }
+    var maskMode by remember { mutableStateOf(0) }
+    var cover by remember { mutableStateOf("www.microsoft.com") }
+    Text("Маскировка TCP-транспорта", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    Segments(listOf("Выкл", "Форма TLS", "TLS + зонды"), maskMode, true) { maskMode = it }
+    if (maskMode > 0) {
+        Field("Домен прикрытия", cover) { cover = it.lowercase().filter { c -> c.isLetterOrDigit() || c == '.' || c == '-' }.take(253) }
+        Text(if (maskMode == 2) "Посторонние подключения будут проксироваться на этот сайт: активные зонды встретит настоящий TLS-сервер."
+            else "Трафик примет форму TLS 1.3 к этому домену. Активные зонды маскировку вскрывают.", color = Muted, style = MaterialTheme.typography.bodyMedium)
+    } else {
+        Text("Текущее поведение: шумный TCP без формы.", color = Muted, style = MaterialTheme.typography.bodyMedium)
+    }
+    val coverValid = cover.count { it == '.' } >= 1 && cover.length >= 4 && !cover.startsWith('.') && !cover.endsWith('.')
     val different = !split || entry.ip.trim() != exit.ip.trim()
     if (!different && entry.ip.isNotBlank()) Text("Для одного адреса выберите «Один VPS».", color = MaterialTheme.colorScheme.error)
-    Action("Проверить и установить", entry.valid() && (!split || exit.valid()) && different && (!online || token.isNotBlank())) {
+    Action("Проверить и установить", entry.valid() && (!split || exit.valid()) && different && (!online || token.isNotBlank()) && (maskMode == 0 || coverValid)) {
         review = true
     }
     if (review) {
@@ -121,7 +133,8 @@ fun SetupForm(model: ClientModel, active: Boolean) {
                 Text(buildString {
                     append(if (split) "R: ${entry.ip}\nX: ${exit.ip}" else "R + X: ${entry.ip}")
                     append("\n\nНа VPS будут созданы службы systemd. На выходе включатся пересылка IPv4, TUN и NAT. При необходимости установятся iproute2 и nftables.")
-                    append("\n\nРазрешите UDP 41001 на R")
+                    append("\n\nРазрешите UDP 41001 и TCP 41001 на R")
+                    if (maskMode > 0) append("\n\nМаскировка: TCP-транспорт примет форму TLS 1.3 к $cover" + if (maskMode == 2) ", зонды будут проксироваться на этот сайт." else ".")
                     if (split) append(" и UDP 41002 от R на X")
                     append(". Изменения выполняются с правами администратора.")
                     if (model.profile != null) append("\n\nПри успехе текущий профиль будет заменён. Сначала сохраните его ключ.")
@@ -130,7 +143,7 @@ fun SetupForm(model: ClientModel, active: Boolean) {
             confirmButton = { TextButton({
                 review = false
                 val hosts = if (split) listOf(entry.take(), exit.take()) else listOf(entry.take())
-                model.install(hosts, if (online) token.trim() else null)
+                model.install(hosts, if (online) token.trim() else null, maskMode, cover.trim())
                 token = ""
             }) { Text("Установить") } },
             dismissButton = { TextButton({ review = false }) { Text("Отмена") } }
