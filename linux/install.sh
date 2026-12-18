@@ -151,7 +151,7 @@ UNIT
         if [ "$part" = x ]; then
             bind=0.0.0.0
             if [ "$role" = both ]; then bind=127.0.0.1; fi
-            args="$bind:41002 rdpi0 10.77.0.2"
+            args="$bind:41002 rdpi0 10.77.0.2 --dns 1.1.1.1:53"
             tcpargs="$bind:41002 rdpi1 10.77.1.2"
             depends="Requires=rdpi-net.service
 After=rdpi-net.service"

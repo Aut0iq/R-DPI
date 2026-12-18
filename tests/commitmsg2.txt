@@ -1,0 +1,1 @@
+Static musl binaries, DNS resolver in the installer, document the inside addressing
