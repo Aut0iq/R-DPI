@@ -179,13 +179,12 @@ class TunnelService : VpnService() {
     private fun tunnel(stopFd: Int) {
         val profile = requireNotNull(Vault(this).profile())
         val native = NativeClient { update(TunnelState.UP) }
-        // Each transport exits through its own tun at the server: the TCP exit
-        // expects the client one /30 higher, matching install.sh (rdpi1).
+        // The key embeds the client inside address exactly as the exit expects
+        // it: nft forwarding rules and the /30 pair on the server are pinned to
+        // it, shifting breaks the return path (found live on TCP·TLS 2026-12-18).
         val tcpMode = profile.tcp || profile.mask != null
-        val clientIp = if (tcpMode) profile.clientIp + 0x100 else profile.clientIp
-        val clientAddress = if (tcpMode) {
-            "${clientIp ushr 24}.${clientIp ushr 16 and 255}.${clientIp ushr 8 and 255}.${clientIp and 255}"
-        } else profile.address
+        val clientIp = profile.clientIp
+        val clientAddress = profile.address
         // Tunnel IPv6 mirrors the core derivation fd77:9::<v4 hex> so both
         // tunnel ends and the validator agree without extra configuration.
         val client6 = "fd77:9::%x:%x".format(clientIp ushr 16, clientIp and 0xffff)
