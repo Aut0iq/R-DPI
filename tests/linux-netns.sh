@@ -35,6 +35,21 @@ pair c c0 10.1.0.2 r r0 10.1.0.1
 pair r r1 10.2.0.1 x x0 10.2.0.2
 pair x eth0 198.51.100.1 testpeer peer0 198.51.100.2
 
+# LINK_MTU=1400 shrinks the R-X link, forcing LIMIT feedback and inner clamping.
+if [ -n "${LINK_MTU:-}" ]; then
+    ip -n r link set dev r1 mtu "$LINK_MTU"
+    ip -n x link set dev x0 mtu "$LINK_MTU"
+fi
+
+# DROP_FRAG=1 emulates middleboxes that kill fragmented outer datagrams.
+if [ -n "${DROP_FRAG:-}" ]; then
+    for ns in r x; do
+        ip netns exec "$ns" nft add table ip fragdrop
+        ip netns exec "$ns" nft add chain ip fragdrop input '{ type filter hook input priority 0; }'
+        ip netns exec "$ns" nft add rule ip fragdrop input ip frag-off \& 0x3fff != 0 drop
+    done
+fi
+
 for ns in c x; do
     ip -n "$ns" tuntap add dev proto0 mode tun
     ip -n "$ns" link set dev proto0 mtu 1358 up
@@ -52,6 +67,7 @@ ip netns exec c "$bin" c /run/keys/c.key 10.1.0.1:41001 proto0 10.77.0.2 "$@" &
 # The target has no default route and cannot reach C except through SNAT on X.
 ip netns exec testpeer python3 -u - <<'PY' &
 import hashlib
+import os
 import socket
 
 listener = socket.socket()
@@ -62,7 +78,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     sock.bind(("198.51.100.2", 9000))
     sock.settimeout(12)
     data, addr = sock.recvfrom(2048)
-    assert addr[0] == "198.51.100.1" and len(data) == 1330, (addr, len(data))
+    want = int(os.environ.get("UDP_SIZE", "1330"))
+    assert addr[0] == "198.51.100.1" and len(data) == want, (addr, len(data))
     print("observed exit:", addr[0])
     sock.sendto(data[::-1], addr)
 conn, peer = listener.accept()
@@ -80,7 +97,7 @@ import hashlib
 import os
 import socket
 
-data = os.urandom(1330)
+data = os.urandom(int(os.environ.get("UDP_SIZE", "1330")))
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     sock.settimeout(0.25)
     for _ in range(40):

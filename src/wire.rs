@@ -17,6 +17,7 @@ pub type Secret = Zeroizing<[u8; 32]>;
 #[repr(u8)]
 pub enum Kind {
     Relay = 1,
+    Limit = 2,
     Ip = 3,
     RelIp = 4,
     Ctrl = 5,
@@ -208,9 +209,14 @@ impl Channel {
         self.next
     }
 
+    pub fn pad_max(&self) -> usize {
+        self.pad_max
+    }
+
     fn kind(&self, value: u8, len: usize) -> Option<Kind> {
         match (self.end, value) {
             (false, 1) if (OVERHEAD..=MAX_WIRE - OVERHEAD).contains(&len) => Some(Kind::Relay),
+            (false, 2) if len == 2 => Some(Kind::Limit),
             (true, 3) if (20..=MTU).contains(&len) => Some(Kind::Ip),
             (true, 4) if (28..=MTU + 8).contains(&len) => Some(Kind::RelIp),
             (true, 5) if len == 9 => Some(Kind::Ctrl),

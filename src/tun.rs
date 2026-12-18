@@ -93,6 +93,45 @@ impl Tun {
     }
 }
 
+fn checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for pair in data.chunks(2) {
+        sum += u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]) as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+// A locally forged RFC 1191 Fragmentation Needed quoting the dropped packet.
+// The source is the packet's own destination: the ICMP then passes the same
+// ingress validation as any other packet arriving from the tunnel, and inner
+// TCP only validates the quoted header anyway.
+pub fn fragmentation_needed(dropped: &[u8], mtu: usize) -> Option<Vec<u8>> {
+    if dropped.len() < 28 || dropped[0] != 0x45 || !(576..=MTU).contains(&mtu) {
+        return None;
+    }
+    let quote = &dropped[..28];
+    let total = 20 + 8 + quote.len();
+    let mut out = vec![0u8; total];
+    out[0] = 0x45;
+    out[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    out[8] = 64;
+    out[9] = 1;
+    out[12..16].copy_from_slice(&dropped[16..20]);
+    out[16..20].copy_from_slice(&dropped[12..16]);
+    let ip_sum = checksum(&out[..20]);
+    out[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    out[20] = 3;
+    out[21] = 4;
+    out[26..28].copy_from_slice(&(mtu as u16).to_be_bytes());
+    out[28..].copy_from_slice(quote);
+    let icmp_sum = checksum(&out[20..]);
+    out[22..24].copy_from_slice(&icmp_sum.to_be_bytes());
+    Some(out)
+}
+
 fn allowed(packet: &[u8], client: Ipv4Addr, from_client: bool) -> bool {
     if !(20..=MTU).contains(&packet.len())
         || packet[0] != 0x45
@@ -127,6 +166,34 @@ fn allowed(packet: &[u8], client: Ipv4Addr, from_client: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragmentation_needed_is_valid_and_passes_ingress_validation() {
+        let client = Ipv4Addr::new(10, 77, 0, 2);
+        // A dropped client packet: TCP to a public host, full tunnel size.
+        let mut inner = vec![0u8; 1358];
+        inner[0] = 0x45;
+        inner[2..4].copy_from_slice(&1358u16.to_be_bytes());
+        inner[9] = 6;
+        inner[12..16].copy_from_slice(&client.octets());
+        inner[16..20].copy_from_slice(&[198, 51, 100, 2]);
+        let ptb = fragmentation_needed(&inner, 1300).unwrap();
+        // Structure: IPv4 + ICMP type 3 code 4 + mtu + quote of header and 8 bytes.
+        assert_eq!(ptb.len(), 20 + 8 + 28);
+        assert_eq!(ptb[9], 1);
+        assert_eq!(ptb[20], 3);
+        assert_eq!(ptb[21], 4);
+        assert_eq!(u16::from_be_bytes([ptb[26], ptb[27]]), 1300);
+        assert_eq!(&ptb[28..], &inner[..28]);
+        // Both checksums verify: summing a valid checksummed block yields zero.
+        assert_eq!(checksum(&ptb[..20]), 0);
+        assert_eq!(checksum(&ptb[20..]), 0);
+        // Arriving from the tunnel it must pass the same validation as traffic.
+        assert!(allowed(&ptb, client, false));
+        // Rejects undersized input and out-of-range MTU.
+        assert!(fragmentation_needed(&inner[..20], 1300).is_none());
+        assert!(fragmentation_needed(&inner, 100).is_none());
+    }
 
     #[test]
     fn refuses_spoofed_sources_internal_destinations_and_fragments() {

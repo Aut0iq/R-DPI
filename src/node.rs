@@ -15,6 +15,48 @@ const IDLE: Duration = Duration::from_secs(75);
 const PENDING: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(250);
 
+// Ask the kernel to never fragment outer datagrams: EMSGSIZE then becomes the
+// signal that the path shrunk, instead of silent fragmentation blackholes.
+fn pmtudisc(sock: &UdpSocket) {
+    // Kernel ABI constants missing from the libc crate: IP_PMTUDISC=10,
+    // IPV6_MTU_DISCOVER=23, value 2 = PMTUDISC_DO for both families.
+    let (level, opt) = if sock.local_addr().map(|a| a.is_ipv4()).unwrap_or(true) {
+        (libc::IPPROTO_IP, 10)
+    } else {
+        (libc::IPPROTO_IPV6, 23)
+    };
+    let value: libc::c_int = 2;
+    unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            level,
+            opt,
+            &value as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&value) as _,
+        );
+    }
+}
+
+fn socket_mtu(sock: &UdpSocket) -> Option<usize> {
+    let (level, opt) = if sock.local_addr().ok()?.is_ipv4() {
+        (libc::IPPROTO_IP, libc::IP_MTU)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU)
+    };
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+    let ok = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            level,
+            opt,
+            &mut value as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (ok == 0 && value > 0).then_some(value as usize)
+}
+
 fn connect(peer: SocketAddr) -> io::Result<UdpSocket> {
     let sock = UdpSocket::bind(if peer.is_ipv4() {
         "0.0.0.0:0"
@@ -22,6 +64,7 @@ fn connect(peer: SocketAddr) -> io::Result<UdpSocket> {
         "[::]:0"
     })?;
     sock.connect(peer)?;
+    pmtudisc(&sock);
     sock.set_nonblocking(true)?;
     Ok(sock)
 }
@@ -97,11 +140,22 @@ fn send(sock: &UdpSocket, to: Option<SocketAddr>, data: &[u8]) -> io::Result<()>
     match result {
         Ok(_) => Ok(()),
         Err(e) if transient(&e) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => Err(io::Error::other(
-            "outer datagram exceeds path MTU; reduce MTU on both TUNs",
-        )),
         Err(e) => Err(e),
     }
+}
+
+fn shrink(sock: &UdpSocket, limit: &mut usize, failed: usize) {
+    let header = if sock.local_addr().map(|a| a.is_ipv4()).unwrap_or(true) {
+        28
+    } else {
+        48
+    };
+    let hint = socket_mtu(sock).map(|mtu| mtu.saturating_sub(header));
+    let shrunk = hint
+        .unwrap_or_else(|| failed.saturating_sub(40))
+        .min(*limit)
+        .min(failed.saturating_sub(1));
+    *limit = shrunk.max(256);
 }
 
 enum Device {
@@ -124,6 +178,13 @@ struct Circuit {
     payload: Payload,
     created: Instant,
     last_in: Instant,
+    // Tx wire-frame caps per direction; they only ever decrease within a
+    // session, since nothing short of a new path probe may raise them.
+    front_limit: usize,
+    back_limit: usize,
+    // Endpoints: largest opaque E-frame the cascade can still carry.
+    peer_limit: usize,
+    limit_sent: Option<Instant>,
 }
 
 impl Circuit {
@@ -141,7 +202,21 @@ impl Circuit {
             payload,
             created: now,
             last_in: now,
+            front_limit: MAX_WIRE,
+            back_limit: MAX_WIRE,
+            peer_limit: usize::MAX,
+            limit_sent: None,
         }
+    }
+
+    // Largest inner IP packet the tunnel can still carry end to end.
+    fn inner_mtu(&self, reliable: bool) -> usize {
+        let rel = if reliable { 8 } else { 0 };
+        let own = self
+            .front_limit
+            .saturating_sub(27 + self.front.pad_max() + 27 + rel);
+        let learned = self.peer_limit.saturating_sub(27 + rel);
+        own.min(learned).min(crate::wire::MTU)
     }
 
     fn expired(&self, client: bool) -> bool {
@@ -152,20 +227,68 @@ impl Circuit {
             || matches!(&self.payload, Payload::Endpoint(t) if t.failed)
     }
 
-    fn inbound(&mut self, device: &Device, peer: SocketAddr, data: &[u8]) -> io::Result<bool> {
+    // Tell the downstream client the largest opaque body the forward path can
+    // still carry. Rate-limited: a broken peer must not turn drops into floods.
+    fn offer_limit(&mut self, listener: &UdpSocket, pad: usize) -> io::Result<()> {
+        if self
+            .limit_sent
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return Ok(());
+        }
+        self.limit_sent = Some(Instant::now());
+        let value = self
+            .back_limit
+            .saturating_sub(27 + pad)
+            .min(u16::MAX as usize) as u16;
+        if let Some(frame) = self.front.seal(Kind::Limit, &value.to_be_bytes()) {
+            send(listener, Some(self.peer), &frame)?;
+        }
+        Ok(())
+    }
+
+    fn inbound(
+        &mut self,
+        device: &Device,
+        listener: &UdpSocket,
+        peer: SocketAddr,
+        data: &[u8],
+    ) -> io::Result<bool> {
         if peer != self.peer {
             return Ok(false);
         }
         let Some(outer) = self.front.open(data) else {
             return Ok(false);
         };
+        if outer.kind == Kind::Limit {
+            // Leg-local advice: endpoints tighten the inner ceiling, the relay
+            // itself has no use for it. Never raised within a session.
+            if matches!(self.payload, Payload::Endpoint(_)) {
+                let value = u16::from_be_bytes([outer.body[0], outer.body[1]]) as usize;
+                self.peer_limit = self.peer_limit.min(value);
+            }
+            return Ok(true);
+        }
         let ok = match (&mut self.payload, device) {
             (Payload::Transit(back), Device::Upstream(up)) => {
                 // R never has an E profile. The authenticated body is copied unchanged.
+                let back_pad = back.pad_max();
                 let Some(packet) = back.seal(Kind::Relay, &outer.body) else {
                     return Ok(false);
                 };
-                send(up, None, &packet)?;
+                if packet.len() > self.back_limit {
+                    self.offer_limit(listener, back_pad)?;
+                    return Ok(true);
+                }
+                match send(up, None, &packet) {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
+                        shrink(up, &mut self.back_limit, packet.len());
+                        self.offer_limit(listener, back_pad)?;
+                        return Ok(true);
+                    }
+                    Err(e) => return Err(e),
+                }
                 true
             }
             (Payload::Endpoint(flow), Device::Local { tun, client, .. }) => {
@@ -179,20 +302,64 @@ impl Circuit {
         Ok(ok)
     }
 
-    fn outbound(&mut self, sock: &UdpSocket, inner: &[u8]) -> io::Result<()> {
-        if let Some(msg) = self.front.seal(Kind::Relay, inner) {
-            send(sock, Some(self.peer), &msg)?;
+    fn outbound(&mut self, device: &Device, sock: &UdpSocket, inner: &[u8]) -> io::Result<()> {
+        let Some(msg) = self.front.seal(Kind::Relay, inner) else {
+            return Ok(());
+        };
+        if msg.len() > self.front_limit {
+            // Reverse-path drop: the relay warns X; endpoints just drop, their
+            // own inner ceiling should have prevented this once it settles.
+            if let (Payload::Transit(back), Device::Upstream(up)) = (&mut self.payload, device) {
+                if self
+                    .limit_sent
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+                {
+                    self.limit_sent = Some(Instant::now());
+                    let value = self
+                        .front_limit
+                        .saturating_sub(27 + self.front.pad_max())
+                        .min(u16::MAX as usize) as u16;
+                    if let Some(frame) = back.seal(Kind::Limit, &value.to_be_bytes()) {
+                        send(up, None, &frame)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        match send(sock, Some(self.peer), &msg) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
+                shrink(sock, &mut self.front_limit, msg.len());
+            }
+            Err(e) => return Err(e),
         }
         Ok(())
     }
 
     fn forward_tun_packet(&mut self, device: &Device, sock: &UdpSocket) -> io::Result<()> {
+        let reliable = match device {
+            Device::Local { reliable, .. } => *reliable,
+            _ => false,
+        };
+        let cap = self.inner_mtu(reliable);
         if let (Payload::Endpoint(flow), Device::Local { tun, client, .. }) =
             (&mut self.payload, device)
         {
             if let Some(ip) = tun.read(*client)? {
+                if ip.len() > cap {
+                    // Router behavior at the tunnel boundary: the client learns
+                    // the real MTU and its TCP clamps MSS, fixing both ways.
+                    // On X there is no way to reach the internet sender, so
+                    // oversized reverse packets are simply dropped.
+                    if *client {
+                        if let Some(ptb) = crate::tun::fragmentation_needed(&ip, cap) {
+                            let _ = tun.deliver(&ptb, false);
+                        }
+                    }
+                    return Ok(());
+                }
                 if let Some(inner) = flow.ip(ip, Instant::now()) {
-                    self.outbound(sock, &inner)?;
+                    self.outbound(device, sock, &inner)?;
                 }
             }
         }
@@ -212,7 +379,7 @@ impl Circuit {
                 let fd = flow.can_read(now).then(|| tun.fd());
                 let delay = flow.wait(now);
                 if let Some(msg) = next {
-                    self.outbound(sock, &msg)?;
+                    self.outbound(device, sock, &msg)?;
                 }
                 Ok((fd, delay))
             }
@@ -310,7 +477,7 @@ impl Client {
             }
             if network {
                 if let Some((peer, data)) = receive(sock)? {
-                    active.inbound(&self.device, peer, &data)?;
+                    active.inbound(&self.device, sock, peer, &data)?;
                 }
             }
         }
@@ -428,7 +595,7 @@ impl Server {
 
     fn front(&mut self, peer: SocketAddr, data: Vec<u8>) -> io::Result<()> {
         if let Some(active) = &mut self.active {
-            if active.inbound(&self.device, peer, &data)? {
+            if active.inbound(&self.device, &self.sock, peer, &data)? {
                 return Ok(());
             }
         }
@@ -444,7 +611,7 @@ impl Server {
                 pending.sent = Instant::now();
             }
         } else if let Step::WaitProof(candidate) = &mut pending.step {
-            if candidate.inbound(&self.device, peer, &data)? {
+            if candidate.inbound(&self.device, &self.sock, peer, &data)? {
                 // No unauthenticated packet or replay of a hello replaces the active circuit.
                 if let Some(Pending {
                     step: Step::WaitProof(link),
@@ -461,10 +628,12 @@ impl Server {
 
     fn upstream(&mut self, data: &[u8]) -> io::Result<()> {
         if let Some(active) = &mut self.active {
-            if let Payload::Transit(back) = &mut active.payload {
-                if let Some(frame) = back.open(data) {
-                    return active.outbound(&self.sock, &frame.body);
-                }
+            let frame = match &mut active.payload {
+                Payload::Transit(back) => back.open(data),
+                _ => None,
+            };
+            if let Some(frame) = frame {
+                return active.outbound(&self.device, &self.sock, &frame.body);
             }
         }
         let Some(Pending {
@@ -538,6 +707,7 @@ impl Server {
 
 fn serve(bind: SocketAddr, keys: Keys, device: Device) -> io::Result<()> {
     let sock = UdpSocket::bind(bind)?;
+    pmtudisc(&sock);
     sock.set_nonblocking(true)?;
     eprintln!("listening on {bind}");
     Server {
@@ -575,4 +745,40 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys, reliable: bool) -> io::Resul
             reliable,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pmtudisc_really_sets_df_on_the_socket() {
+        let sock = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        pmtudisc(&sock);
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+        let ok = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_IP,
+                10, // IP_PMTUDISC
+                &mut value as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(ok, 0);
+        assert_eq!(value, 2); // IP_PMTUDISC_DO
+    }
+
+    #[test]
+    fn shrink_only_decreases_and_respects_mtu_hint() {
+        let sock = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut limit = MAX_WIRE;
+        shrink(&sock, &mut limit, 1400);
+        assert!(limit < MAX_WIRE && limit >= 256);
+        let before = limit;
+        // A smaller failure never raises the ceiling.
+        shrink(&sock, &mut limit, 1300);
+        assert!(limit <= before);
+    }
 }
