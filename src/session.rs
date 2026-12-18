@@ -94,6 +94,7 @@ pub struct Profile {
     reply_key: Secret,
     end: bool,
     pub pad: usize,
+    pub jitter: u64,
 }
 
 pub struct Exchange {
@@ -121,6 +122,7 @@ impl Profile {
             reply_key: expand(&hk, &encode(&[b"boot", b"r2i"])),
             end: layer == b'E',
             pad: crate::wire::PAD,
+            jitter: 0,
         }
     }
 
@@ -148,7 +150,7 @@ impl Profile {
         let bind = expand(&root, &encode(&[b"bind", hash]));
         let genome = Hkdf::new(Some(bind.as_ref()), seed.as_ref());
         Some(Channel::new(
-            &genome, &self.ctx, hash, initiator, self.end, self.pad,
+            &genome, &self.ctx, hash, initiator, self.end, self.pad, self.jitter,
         ))
     }
 

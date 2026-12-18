@@ -185,6 +185,10 @@ struct Circuit {
     // Endpoints: largest opaque E-frame the cascade can still carry.
     peer_limit: usize,
     limit_sent: Option<Instant>,
+    // Jittered sends wait here; due times never decrease within the queue, so
+    // per-stream ordering survives independent per-frame delays (spec section 7).
+    queue: VecDeque<(Instant, bool, Vec<u8>)>,
+    sched: Instant,
 }
 
 impl Circuit {
@@ -206,6 +210,59 @@ impl Circuit {
             back_limit: MAX_WIRE,
             peer_limit: usize::MAX,
             limit_sent: None,
+            queue: VecDeque::new(),
+            sched: now,
+        }
+    }
+
+    fn enqueue(&mut self, bytes: Vec<u8>, up: bool, jitter_ns: u64) {
+        let earliest = Instant::now() + Duration::from_nanos(jitter_ns);
+        let due = earliest.max(self.sched);
+        self.sched = due;
+        self.queue.push_back((due, up, bytes));
+    }
+
+    fn time_until_due(&self) -> Duration {
+        self.queue
+            .front()
+            .map(|(due, ..)| due.saturating_duration_since(Instant::now()))
+            .unwrap_or(TICK)
+    }
+
+    // Send every frame whose delay has passed. Returns nothing; callers use
+    // time_until_due() right before waiting so just-enqueued frames still cap
+    // the poll timeout.
+    fn flush(&mut self, device: &Device, listener: &UdpSocket) -> io::Result<()> {
+        loop {
+            match self.queue.front() {
+                None => return Ok(()),
+                Some((due, ..)) if *due > Instant::now() => return Ok(()),
+                _ => {}
+            }
+            let (_, up, bytes) = self.queue.pop_front().unwrap();
+            let result = if up {
+                match device {
+                    Device::Upstream(sock) => send(sock, None, &bytes),
+                    _ => Ok(()),
+                }
+            } else {
+                send(listener, Some(self.peer), &bytes)
+            };
+            if let Err(e) = result {
+                if e.raw_os_error() == Some(libc::EMSGSIZE) {
+                    // The size checks at enqueue time already emit LIMIT; here
+                    // the ceiling just tightens so following frames conform.
+                    if up {
+                        if let Device::Upstream(sock) = device {
+                            shrink(sock, &mut self.back_limit, bytes.len());
+                        }
+                    } else {
+                        shrink(listener, &mut self.front_limit, bytes.len());
+                    }
+                } else {
+                    return Err(e);
+                }
+            }
         }
     }
 
@@ -273,22 +330,16 @@ impl Circuit {
             (Payload::Transit(back), Device::Upstream(up)) => {
                 // R never has an E profile. The authenticated body is copied unchanged.
                 let back_pad = back.pad_max();
+                let jitter = back.jitter_ns();
                 let Some(packet) = back.seal(Kind::Relay, &outer.body) else {
                     return Ok(false);
                 };
+                let _ = up;
                 if packet.len() > self.back_limit {
                     self.offer_limit(listener, back_pad)?;
                     return Ok(true);
                 }
-                match send(up, None, &packet) {
-                    Ok(()) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
-                        shrink(up, &mut self.back_limit, packet.len());
-                        self.offer_limit(listener, back_pad)?;
-                        return Ok(true);
-                    }
-                    Err(e) => return Err(e),
-                }
+                self.enqueue(packet, true, jitter);
                 true
             }
             (Payload::Endpoint(flow), Device::Local { tun, client, .. }) => {
@@ -302,7 +353,8 @@ impl Circuit {
         Ok(ok)
     }
 
-    fn outbound(&mut self, device: &Device, sock: &UdpSocket, inner: &[u8]) -> io::Result<()> {
+    fn outbound(&mut self, device: &Device, inner: &[u8]) -> io::Result<()> {
+        let jitter = self.front.jitter_ns();
         let Some(msg) = self.front.seal(Kind::Relay, inner) else {
             return Ok(());
         };
@@ -326,13 +378,7 @@ impl Circuit {
             }
             return Ok(());
         }
-        match send(sock, Some(self.peer), &msg) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
-                shrink(sock, &mut self.front_limit, msg.len());
-            }
-            Err(e) => return Err(e),
-        }
+        self.enqueue(msg, false, jitter);
         Ok(())
     }
 
@@ -359,7 +405,7 @@ impl Circuit {
                     return Ok(());
                 }
                 if let Some(inner) = flow.ip(ip, Instant::now()) {
-                    self.outbound(device, sock, &inner)?;
+                    self.outbound(device, &inner)?;
                 }
             }
         }
@@ -379,7 +425,7 @@ impl Circuit {
                 let fd = flow.can_read(now).then(|| tun.fd());
                 let delay = flow.wait(now);
                 if let Some(msg) = next {
-                    self.outbound(device, sock, &msg)?;
+                    self.outbound(device, &msg)?;
                 }
                 Ok((fd, delay))
             }
@@ -466,12 +512,14 @@ impl Client {
         let mut notify = Some(ready);
         while !active.expired(true) {
             let (fd, delay) = active.prepare(&self.device, sock)?;
+            active.flush(&self.device, sock)?;
             if matches!(&active.payload, Payload::Endpoint(t) if t.ready) {
                 if let Some(f) = notify.take() {
                     f();
                 }
             }
-            let (network, local) = wait(sock, fd, delay, cancel)?;
+            let cap = active.time_until_due();
+            let (network, local) = wait(sock, fd, delay.min(cap), cancel)?;
             if local {
                 active.forward_tun_packet(&self.device, sock)?;
             }
@@ -633,7 +681,7 @@ impl Server {
                 _ => None,
             };
             if let Some(frame) = frame {
-                return active.outbound(&self.device, &self.sock, &frame.body);
+                return active.outbound(&self.device, &frame.body);
             }
         }
         let Some(Pending {
@@ -681,7 +729,12 @@ impl Server {
                 (None, Device::Upstream(up)) => (Some(up.as_raw_fd()), TICK),
                 (None, Device::Local { .. }) => (None, TICK),
             };
-            let (network, local) = wait(&self.sock, fd, delay, None)?;
+            let mut cap = TICK;
+            if let Some(active) = &mut self.active {
+                active.flush(&self.device, &self.sock)?;
+                cap = active.time_until_due();
+            }
+            let (network, local) = wait(&self.sock, fd, delay.min(cap), None)?;
             if local {
                 match &self.device {
                     Device::Upstream(up) => {

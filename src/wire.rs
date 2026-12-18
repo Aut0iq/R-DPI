@@ -112,6 +112,7 @@ struct Direction {
     hp: Secret,
     layout: Secret,
     pad: Secret,
+    jitter: Secret,
     prefix: [u8; 4],
     ad: Vec<u8>,
 }
@@ -126,6 +127,7 @@ impl Direction {
             hp: key(b"hp"),
             layout: key(b"layout"),
             pad: key(b"pad"),
+            jitter: key(b"jitter"),
             prefix,
             ad: encode(&[ctx, hash, dir]),
         }
@@ -172,6 +174,7 @@ pub struct Channel {
     rx: Direction,
     end: bool,
     pad_max: usize,
+    jitter_ms: u64,
     next: u64,
     replay: Replay,
 }
@@ -184,6 +187,7 @@ impl Channel {
         initiator: bool,
         end: bool,
         pad_max: usize,
+        jitter_ms: u64,
     ) -> Self {
         let forward = Direction::new(genome, ctx, hash, b"i2r");
         let reverse = Direction::new(genome, ctx, hash, b"r2i");
@@ -197,6 +201,7 @@ impl Channel {
             rx,
             end,
             pad_max: pad_max.min(MAX_PAD),
+            jitter_ms,
             next: 0,
             replay: Replay {
                 highest: 0,
@@ -211,6 +216,22 @@ impl Channel {
 
     pub fn pad_max(&self) -> usize {
         self.pad_max
+    }
+
+    // Delay for the next outgoing frame in nanoseconds, in 0..=jitter_ms.
+    // Deterministic per packet number: retransmissions of one frame share one
+    // value while consecutive frames are independent.
+    pub fn jitter_ns(&self) -> u64 {
+        if self.jitter_ms == 0 {
+            return 0;
+        }
+        let range = self.jitter_ms * 1_000_000 + 1;
+        let draw = u64::from_be_bytes(
+            mac(&self.tx.jitter, &[&self.next.to_be_bytes()])[..8]
+                .try_into()
+                .unwrap(),
+        );
+        draw % range
     }
 
     fn kind(&self, value: u8, len: usize) -> Option<Kind> {
@@ -291,7 +312,7 @@ impl Channel {
 #[cfg(test)]
 pub fn test_endpoints() -> (Channel, Channel) {
     let root = Hkdf::from_prk(&[7; 32]).unwrap();
-    let channel = |init| Channel::new(&root, b"KAT", &[9; 32], init, true, PAD);
+    let channel = |init| Channel::new(&root, b"KAT", &[9; 32], init, true, PAD, 0);
     (channel(true), channel(false))
 }
 
@@ -316,9 +337,28 @@ mod tests {
     }
 
     #[test]
+    fn jitter_is_bounded_deterministic_per_pn_and_off_at_zero() {
+        let root = Hkdf::from_prk(&[4; 32]).unwrap();
+        let mut ch = Channel::new(&root, b"KAT", &[7; 32], true, false, 0, 2);
+        let first = ch.jitter_ns();
+        assert!(first <= 2_000_000);
+        // Same packet number, same value.
+        assert_eq!(first, ch.jitter_ns());
+        // Consume the packet number: values may differ but stay in range.
+        ch.seal(Kind::Relay, &[1; 40]).unwrap();
+        for _ in 0..200 {
+            assert!(ch.jitter_ns() <= 2_000_000);
+            ch.seal(Kind::Relay, &[1; 40]).unwrap();
+        }
+        // Jitter zero means no delay ever.
+        let calm = Channel::new(&root, b"KAT", &[7; 32], true, false, 0, 0);
+        assert_eq!(calm.jitter_ns(), 0);
+    }
+
+    #[test]
     fn padding_profiles_and_cross_profile_acceptance() {
         let root = Hkdf::from_prk(&[3; 32]).unwrap();
-        let leg = |init, pad| Channel::new(&root, b"KAT", &[8; 32], init, false, pad);
+        let leg = |init, pad| Channel::new(&root, b"KAT", &[8; 32], init, false, pad, 0);
         let body = vec![7; 100];
         // Control profile: no padding, one constant wire size.
         let mut zero_tx = leg(true, 0);

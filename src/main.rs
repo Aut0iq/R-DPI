@@ -27,6 +27,7 @@ fn parse_tcp_options(
     tcp: &mut bool,
     cfg: &mut tcpnode::TcpCfg,
     pad: &mut usize,
+    jitter: &mut u64,
 ) -> Result<(), Box<dyn Error>> {
     let mut i = 0;
     while i < options.len() {
@@ -44,6 +45,18 @@ fn parse_tcp_options(
                     return Err(format!("--pad accepts at most {} bytes", rdpi::wire::MAX_PAD).into());
                 }
                 *pad = value;
+            }
+            "--jitter" => {
+                i += 1;
+                let value: u64 = options
+                    .get(i)
+                    .ok_or("--jitter needs milliseconds")?
+                    .parse()
+                    .map_err(|_| "--jitter expects milliseconds")?;
+                if value > 100 {
+                    return Err("--jitter accepts at most 100 ms".into());
+                }
+                *jitter = value;
             }
             "--tls" => {
                 i += 1;
@@ -96,7 +109,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         [role, file, bind, remote, options @ ..] if role == "r" => {
             let (mut tcp, mut cfg) = (false, tcpnode::TcpCfg::default());
             let mut pad = rdpi::wire::PAD;
-            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad)?;
+            let mut jitter = 0;
+            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad, &mut jitter)?;
             let listen = address(bind, true)?;
             let exit = address(remote, false)?;
             if listen == exit {
@@ -105,6 +119,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut keys = session::load(b'r', file)?;
             keys.front.pad = pad;
             keys.back.pad = pad;
+            keys.front.jitter = jitter;
+            keys.back.jitter = jitter;
             if tcp {
                 tcpnode::relay(listen, exit, keys, cfg)?;
             } else {
@@ -122,12 +138,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             let mut pad = rdpi::wire::PAD;
-            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad)?;
+            let mut jitter = 0;
+            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad, &mut jitter)?;
             let peer = address(addr, role == "x")?;
             let client: Ipv4Addr = ip.parse()?;
             let mut keys = session::load(role.as_bytes()[0], file)?;
             keys.front.pad = pad;
             keys.back.pad = pad;
+            keys.front.jitter = jitter;
+            keys.back.jitter = jitter;
             let tun = tun::Tun::open(dev, client)?;
             match (role.as_str(), tcp) {
                 ("x", false) => node::exit(peer, tun, keys, reliable)?,
