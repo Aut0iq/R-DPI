@@ -355,6 +355,16 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
         excluded = chosen
         showApps = false
     }) { showApps = false }
+    var showSplit by remember { mutableStateOf(false) }
+    var split by remember { mutableStateOf(Vault(context).split()) }
+    TextButton({ showSplit = true }) {
+        Text(if (split.isBlank()) "Split-правила" else "Split-правила (вкл)")
+    }
+    if (showSplit) SplitRules(split, status.active, { rules ->
+        Vault(context).saveSplit(rules)
+        split = rules
+        showSplit = false
+    }) { showSplit = false }
     Text("IPv4 и DNS идут через VPN. Один ключ рассчитан на одно активное устройство.",
         color = Muted, style = MaterialTheme.typography.bodyMedium)
     replace?.let { profile ->
@@ -363,6 +373,39 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
             confirmButton = { TextButton({ replace = null; save(profile) }) { Text("Заменить") } },
             dismissButton = { TextButton({ replace = null }) { Text("Отмена") } })
     }
+}
+
+@Composable
+private fun SplitRules(current: String, active: Boolean, save: (String) -> Unit, close: () -> Unit) {
+    val context = LocalContext.current
+    var text by remember { mutableStateOf(current) }
+    val error = if (text.isBlank()) null else runCatching {
+        Split.parse(text) { cc ->
+            runCatching { context.assets.open("geoip/$cc-v4.zone").close() }.isSuccess
+        }
+    }.exceptionOrNull()?.message
+    AlertDialog(
+        onDismissRequest = close, title = { Text("Split-правила") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "По одному правилу на строку: «direct geoip:ru» или «direct 203.0.113.0/24». " +
+                        "Перечисленные адреса работают напрямую, всё остальное — через VPN." +
+                        if (active) " Применится после переподключения." else "",
+                    color = Muted, style = MaterialTheme.typography.bodyMedium
+                )
+                OutlinedTextField(
+                    value = text, onValueChange = { text = it },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp),
+                    placeholder = { Text("direct geoip:ru") },
+                    isError = error != null,
+                    supportingText = error?.let { e -> { Text(e) } }
+                )
+            }
+        },
+        confirmButton = { TextButton(enabled = error == null, onClick = { save(text) }) { Text("Сохранить") } },
+        dismissButton = { TextButton(close) { Text("Отмена") } }
+    )
 }
 
 @Composable

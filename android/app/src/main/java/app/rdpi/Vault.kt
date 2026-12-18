@@ -73,4 +73,10 @@ class Vault(context: Context) {
     fun exclude(packages: Set<String>) {
         check(prefs.edit().putStringSet("excluded", packages).commit())
     }
+
+    // Split rules are routing policy, not credentials: stored plain like the app list.
+    fun split(): String = prefs.getString("split", "") ?: ""
+    fun saveSplit(rules: String) {
+        check(prefs.edit().putString("split", rules).commit())
+    }
 }

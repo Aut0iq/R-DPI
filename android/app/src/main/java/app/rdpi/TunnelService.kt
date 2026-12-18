@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.TrafficStats
 import android.net.VpnService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.content.pm.PackageManager
@@ -205,6 +206,25 @@ class TunnelService : VpnService() {
             } catch (_: PackageManager.NameNotFoundException) {
                 // Uninstalled since the choice was made.
             }
+        }
+        val splitText = Vault(this).split()
+        if (splitText.isNotBlank()) {
+            // Route exclusion needs API 33; below that the only honest answer
+            // is to refuse rather than silently tunnel what the user asked
+            // to keep direct.
+            check(Build.VERSION.SDK_INT >= 33) { "Split tunneling needs Android 13 or newer" }
+            val split = Split.parse(splitText) { cc ->
+                runCatching { assets.open("geoip/$cc-v4.zone").close() }.isSuccess
+            }
+            val started = System.nanoTime()
+            var count = 0
+            for (prefix in split.cidrs) { builder.excludeRoute(prefix); count++ }
+            for (cc in split.countries) {
+                for (prefix in Split.zone(this, cc, false)) { builder.excludeRoute(prefix); count++ }
+                for (prefix in Split.zone(this, cc, true)) { builder.excludeRoute(prefix); count++ }
+            }
+            android.util.Log.i("rdpi", "split: $count excluded routes prepared in " +
+                ((System.nanoTime() - started) / 1_000_000) + "ms")
         }
         val tun = builder.establish()
         requireNotNull(tun).use { device ->
