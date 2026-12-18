@@ -93,6 +93,7 @@ pub struct Profile {
     request_key: Secret,
     reply_key: Secret,
     end: bool,
+    pub pad: usize,
 }
 
 pub struct Exchange {
@@ -119,6 +120,7 @@ impl Profile {
             request_key: expand(&hk, &encode(&[b"boot", b"i2r"])),
             reply_key: expand(&hk, &encode(&[b"boot", b"r2i"])),
             end: layer == b'E',
+            pad: crate::wire::PAD,
         }
     }
 
@@ -145,7 +147,9 @@ impl Profile {
         let root = Hkdf::from_prk(self.root.as_ref()).ok()?;
         let bind = expand(&root, &encode(&[b"bind", hash]));
         let genome = Hkdf::new(Some(bind.as_ref()), seed.as_ref());
-        Some(Channel::new(&genome, &self.ctx, hash, initiator, self.end))
+        Some(Channel::new(
+            &genome, &self.ctx, hash, initiator, self.end, self.pad,
+        ))
     }
 
     fn valid_child(&self, n: usize) -> bool {

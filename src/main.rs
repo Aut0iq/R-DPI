@@ -15,6 +15,9 @@ proto c C_KEY R_IP:PORT TUN CLIENT_IPV4 [--reliable]
 
 proto r|x|c ... --tcp   use the TCP transport instead of UDP
 
+Common options:
+  --pad BYTES     padding profile on relay legs: 0 (control), 32 (base), 64 (max)
+
 TCP transport options:
   --tls SNI       wrap streams in a TLS 1.3 shape with this cover name
   --cover H:PORT  relay connections that never authenticate to this site";
@@ -23,12 +26,25 @@ fn parse_tcp_options(
     options: &[String],
     tcp: &mut bool,
     cfg: &mut tcpnode::TcpCfg,
+    pad: &mut usize,
 ) -> Result<(), Box<dyn Error>> {
     let mut i = 0;
     while i < options.len() {
         match options[i].as_str() {
             "--tcp" => *tcp = true,
             "--reliable" => {}
+            "--pad" => {
+                i += 1;
+                let value: usize = options
+                    .get(i)
+                    .ok_or("--pad needs a byte count")?
+                    .parse()
+                    .map_err(|_| "--pad expects a number of bytes")?;
+                if value > rdpi::wire::MAX_PAD {
+                    return Err(format!("--pad accepts at most {} bytes", rdpi::wire::MAX_PAD).into());
+                }
+                *pad = value;
+            }
             "--tls" => {
                 i += 1;
                 cfg.tls = Some(
@@ -79,13 +95,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         [cmd, dir] if cmd == "init" => session::generate(dir)?,
         [role, file, bind, remote, options @ ..] if role == "r" => {
             let (mut tcp, mut cfg) = (false, tcpnode::TcpCfg::default());
-            parse_tcp_options(options, &mut tcp, &mut cfg)?;
+            let mut pad = rdpi::wire::PAD;
+            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad)?;
             let listen = address(bind, true)?;
             let exit = address(remote, false)?;
             if listen == exit {
                 return Err("the relay cannot point to its own listener".into());
             }
-            let keys = session::load(b'r', file)?;
+            let mut keys = session::load(b'r', file)?;
+            keys.front.pad = pad;
+            keys.back.pad = pad;
             if tcp {
                 tcpnode::relay(listen, exit, keys, cfg)?;
             } else {
@@ -102,10 +121,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                     _ => {}
                 }
             }
-            parse_tcp_options(options, &mut tcp, &mut cfg)?;
+            let mut pad = rdpi::wire::PAD;
+            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad)?;
             let peer = address(addr, role == "x")?;
             let client: Ipv4Addr = ip.parse()?;
-            let keys = session::load(role.as_bytes()[0], file)?;
+            let mut keys = session::load(role.as_bytes()[0], file)?;
+            keys.front.pad = pad;
+            keys.back.pad = pad;
             let tun = tun::Tun::open(dev, client)?;
             match (role.as_str(), tcp) {
                 ("x", false) => node::exit(peer, tun, keys, reliable)?,

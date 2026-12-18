@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::time::{Duration, Instant};
 
-use crate::wire::{Channel, Frame, Kind, MAX_WIRE, PAD};
+use crate::wire::{Channel, Frame, Kind, MAX_PAD, MAX_WIRE};
 
 const READY: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 1];
 const WINDOW: u64 = 8192;
@@ -323,7 +323,9 @@ impl Transport {
             // control, upgrade if UDP-only traffic needs fairness
             return Some(packet);
         }
-        let bytes = packet.len() + 27 + PAD;
+        // Cost reserve covers the outer shell at the largest padding profile,
+        // so congestion accounting stays conservative under any --pad value.
+        let bytes = packet.len() + 27 + MAX_PAD;
         if self.sent.is_empty() {
             self.probe_at = now + self.pto();
         }

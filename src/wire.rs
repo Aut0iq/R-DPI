@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 pub const MTU: usize = 1358;
 pub const MAX_WIRE: usize = 1452;
 pub const PAD: usize = 32;
+pub const MAX_PAD: usize = 64;
 const OVERHEAD: usize = 27;
 const WINDOW: usize = 32768;
 const PN_LIMIT: u64 = 1 << 32;
@@ -169,12 +170,20 @@ pub struct Channel {
     tx: Direction,
     rx: Direction,
     end: bool,
+    pad_max: usize,
     next: u64,
     replay: Replay,
 }
 
 impl Channel {
-    pub fn new(genome: &Hkdf<Sha256>, ctx: &[u8], hash: &[u8], initiator: bool, end: bool) -> Self {
+    pub fn new(
+        genome: &Hkdf<Sha256>,
+        ctx: &[u8],
+        hash: &[u8],
+        initiator: bool,
+        end: bool,
+        pad_max: usize,
+    ) -> Self {
         let forward = Direction::new(genome, ctx, hash, b"i2r");
         let reverse = Direction::new(genome, ctx, hash, b"r2i");
         let (tx, rx) = if initiator {
@@ -186,6 +195,7 @@ impl Channel {
             tx,
             rx,
             end,
+            pad_max: pad_max.min(MAX_PAD),
             next: 0,
             replay: Replay {
                 highest: 0,
@@ -219,10 +229,10 @@ impl Channel {
         self.next += 1;
         let mut tail = body.to_vec();
         if !self.end {
-            let room = PAD.min(MAX_WIRE - OVERHEAD - body.len());
+            let room = self.pad_max.min(MAX_WIRE - OVERHEAD - body.len());
             let r = mac(&self.tx.pad, &[&self.tx.prefix, &pn.to_be_bytes()]);
             let n = u32::from_be_bytes(r[..4].try_into().unwrap()) as usize % (room + 1);
-            tail.extend_from_slice(&random::<PAD>()[..n]);
+            tail.extend_from_slice(&random::<MAX_PAD>()[..n]);
         }
         let count = (body.len() as u16).to_be_bytes();
         let mut msg = pack(&self.tx.layout, b"in", [&[kind as u8], &count, &tail]);
@@ -256,7 +266,10 @@ impl Channel {
         let [kind, len, tail] = unpack(&self.rx.layout, b"in", &mut msg, [1, 2, n - OVERHEAD])?;
         let len = u16::from_be_bytes(len.try_into().ok()?) as usize;
         let pad = tail.len().checked_sub(len)?;
-        if pad > if self.end { 0 } else { PAD } {
+        // Padding is a sender-side profile choice: accept up to the largest
+        // defined profile regardless of the local one, so mixed-profile
+        // deployments do not silently drop each other's frames.
+        if pad > if self.end { 0 } else { MAX_PAD } {
             return None;
         }
         let kind = self.kind(kind[0], len)?;
@@ -272,7 +285,7 @@ impl Channel {
 #[cfg(test)]
 pub fn test_endpoints() -> (Channel, Channel) {
     let root = Hkdf::from_prk(&[7; 32]).unwrap();
-    let channel = |init| Channel::new(&root, b"KAT", &[9; 32], init, true);
+    let channel = |init| Channel::new(&root, b"KAT", &[9; 32], init, true, PAD);
     (channel(true), channel(false))
 }
 
@@ -294,6 +307,31 @@ mod tests {
         ];
         assert_eq!(tx.seal(Kind::Ip, &ip).unwrap(), expected);
         assert_eq!(rx.open(&expected).unwrap().body, ip);
+    }
+
+    #[test]
+    fn padding_profiles_and_cross_profile_acceptance() {
+        let root = Hkdf::from_prk(&[3; 32]).unwrap();
+        let leg = |init, pad| Channel::new(&root, b"KAT", &[8; 32], init, false, pad);
+        let body = vec![7; 100];
+        // Control profile: no padding, one constant wire size.
+        let mut zero_tx = leg(true, 0);
+        let bare = zero_tx.seal(Kind::Relay, &body).unwrap();
+        assert_eq!(bare.len(), 27 + 100);
+        assert_eq!(zero_tx.seal(Kind::Relay, &body).unwrap().len(), bare.len());
+        // Max profile: sizes vary within the padded range, never exceed it.
+        let mut wide_tx = leg(true, 64);
+        let sizes: Vec<usize> = (0..32)
+            .map(|_| wide_tx.seal(Kind::Relay, &body).unwrap().len())
+            .collect();
+        assert!(sizes.iter().all(|&n| (127..=127 + 64).contains(&n)));
+        assert!(sizes.iter().collect::<std::collections::BTreeSet<_>>().len() > 1);
+        // Frames of the largest profile open on a zero-profile receiver.
+        let mut zero_rx = leg(false, 0);
+        for n in 0..8 {
+            let frame = wide_tx.seal(Kind::Relay, &body).unwrap();
+            assert_eq!(zero_rx.open(&frame).unwrap().body, body, "frame {n}");
+        }
     }
 
     #[test]
