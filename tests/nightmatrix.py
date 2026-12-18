@@ -213,8 +213,6 @@ def speedtest_row(network, mode, folder, loss, rtt, rsrp, snr):
     launch("org.zwanoo.android.speedtest")
     time.sleep(13)  # provider search
     tap(*GO)
-    time.sleep(15)
-    tap(*GO)  # insurance in case the first tap landed during provider search
     digits = ""
     png = ""
     # slow networks stretch phases; sample three times and keep them all
