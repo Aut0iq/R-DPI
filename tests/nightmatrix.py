@@ -91,12 +91,15 @@ PIN = "91485670"
 
 
 def screen_nodes():
-    sh(["uiautomator", "dump", "/sdcard/ui.xml"])
-    subprocess.run(["adb", "pull", "/sdcard/ui.xml", r"F:\Proto\.build\wake.xml"],
-                   capture_output=True, timeout=20)
+    sh(["rm", "-f", "/sdcard/ui.xml"])
+    sh(["uiautomator", "dump", "/sdcard/ui.xml"], timeout=30)
+    local = r"F:\Proto\.build\wake.xml"
+    if os.path.exists(local):
+        os.remove(local)
+    subprocess.run(["adb", "pull", "/sdcard/ui.xml", local], capture_output=True, timeout=20)
     try:
         import xml.etree.ElementTree as ET
-        return list(ET.parse(r"F:\Proto\.build\wake.xml").iter("node"))
+        return list(ET.parse(local).iter("node"))
     except Exception:
         return []
 
@@ -167,8 +170,16 @@ def shot_and_dump(folder, name):
     xml = os.path.join(folder, name + ".xml")
     sh(["screencap", "-p", "/sdcard/scr.png"])
     subprocess.run(["adb", "pull", "/sdcard/scr.png", png], capture_output=True, timeout=20)
-    sh(["uiautomator", "dump", "/sdcard/ui.xml"])
-    subprocess.run(["adb", "pull", "/sdcard/ui.xml", xml], capture_output=True, timeout=20)
+    # uiaomator sometimes silently fails; remove the stale copy first so we never
+    # pull a previous dump, and retry once when that happens
+    for attempt in range(2):
+        sh(["rm", "-f", "/sdcard/ui.xml"])
+        sh(["uiautomator", "dump", "/sdcard/ui.xml"], timeout=30)
+        if os.path.exists(xml):
+            os.remove(xml)
+        r = subprocess.run(["adb", "pull", "/sdcard/ui.xml", xml], capture_output=True, timeout=20)
+        if os.path.exists(xml):
+            break
     digits = ""
     try:
         import xml.etree.ElementTree as ET

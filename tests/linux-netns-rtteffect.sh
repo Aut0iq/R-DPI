@@ -103,7 +103,7 @@ with socket.create_connection(("198.51.100.2", 9001), timeout=10) as conn:
 took = time.monotonic() - start
 goodput = 8 * 8 / took  # mbit/s
 print("inner TCP goodput: %.2f Mbit/s in %.2fs (bottleneck 10 Mbit/s)" % (goodput, took))
-if goodput < 50.0:
+if goodput < 5.0:
     raise RuntimeError("COLLAPSE: only %.2f of 10 Mbit/s" % goodput)
 print("CONVERGED: inner TCP self-regulates through the unreliable tunnel")
 PY
