@@ -186,9 +186,14 @@ class TunnelService : VpnService() {
         val clientAddress = if (tcpMode) {
             "${clientIp ushr 24}.${clientIp ushr 16 and 255}.${clientIp ushr 8 and 255}.${clientIp and 255}"
         } else profile.address
+        // Tunnel IPv6 mirrors the core derivation fd77:9::<v4 hex> so both
+        // tunnel ends and the validator agree without extra configuration.
+        val client6 = "fd77:9::%x:%x".format(clientIp ushr 16, clientIp and 0xffff)
         val builder = Builder().setSession("R-DPI").setMtu(1280)
             .addAddress(clientAddress, 32)
             .addRoute("0.0.0.0", 0)
+            .addAddress(client6, 64)
+            .addRoute("::", 0)
             .addDnsServer("1.1.1.1").addDnsServer("9.9.9.9")
             .setBlocking(false).setConfigureIntent(openApp())
         for (pkg in Vault(this).excluded()) {

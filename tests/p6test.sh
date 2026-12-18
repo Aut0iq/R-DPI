@@ -1,0 +1,16 @@
+#!/bin/bash
+export RUSTUP_HOME=/mnt/f/Proto/.build/rustup
+export CARGO_HOME=/mnt/f/Proto/.build/cargo
+export PATH="/mnt/f/Proto/.build/cargo/bin:$PATH"
+cd /mnt/f/Proto || exit 1
+echo "=== netns default (v4+v6)"
+sh tests/linux-netns.sh target/release/proto 2>&1 | grep -E 'verified|PASS|FAIL|Error' 
+echo "=== netns reliable"
+sh tests/linux-netns.sh target/release/proto --reliable 2>&1 | grep -E 'verified|PASS|FAIL|Error'
+echo "=== netns tcp"
+sh tests/linux-netns.sh target/release/proto --tcp 2>&1 | grep -E 'verified|PASS|FAIL|Error'
+echo "=== netns LINK_MTU=1400"
+LINK_MTU=1400 UDP_SIZE=1100 sh tests/linux-netns.sh target/release/proto 2>&1 | grep -E 'verified|PASS|FAIL|Error'
+echo "=== android native check"
+(cd android/native && cargo check --locked 2>&1 | tail -1)
+echo P6-TESTS-DONE

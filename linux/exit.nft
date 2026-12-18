@@ -2,6 +2,9 @@
 define WAN = "eth0"
 define TUN = "proto0"
 define CLIENT = 10.77.0.2
+# Tunnel IPv6 derives from the client IPv4 (fd77:9::<v4 hex>). For the default
+# 10.77.0.2 it is fd77:9::a4d:2.
+define CLIENT6 = fd77:9::a4d:2
 
 table ip proto_x {
     chain input {
@@ -20,5 +23,27 @@ table ip proto_x {
     chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
         iifname $TUN oifname $WAN ip saddr $CLIENT masquerade
+    }
+}
+
+# If this host has no IPv6 upstream, delete this table: tunnel IPv6 then dies
+# at the input drop instead of leaking anywhere.
+table ip6 proto_x6 {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname $TUN drop
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        iifname $TUN oifname $WAN ip6 saddr $CLIENT6 ct state { new, established, related } accept
+        iifname $TUN drop
+        iifname $WAN oifname $TUN ip6 daddr $CLIENT6 ct state { established, related } accept
+        oifname $TUN drop
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname $TUN oifname $WAN ip6 saddr $CLIENT6 masquerade
     }
 }

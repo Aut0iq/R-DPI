@@ -382,7 +382,7 @@ impl Circuit {
         Ok(())
     }
 
-    fn forward_tun_packet(&mut self, device: &Device, sock: &UdpSocket) -> io::Result<()> {
+    fn forward_tun_packet(&mut self, device: &Device) -> io::Result<()> {
         let reliable = match device {
             Device::Local { reliable, .. } => *reliable,
             _ => false,
@@ -412,11 +412,7 @@ impl Circuit {
         Ok(())
     }
 
-    fn prepare(
-        &mut self,
-        device: &Device,
-        sock: &UdpSocket,
-    ) -> io::Result<(Option<RawFd>, Duration)> {
+    fn prepare(&mut self, device: &Device) -> io::Result<(Option<RawFd>, Duration)> {
         match (&mut self.payload, device) {
             (Payload::Transit(_), Device::Upstream(up)) => Ok((Some(up.as_raw_fd()), TICK)),
             (Payload::Endpoint(flow), Device::Local { tun, .. }) => {
@@ -511,7 +507,7 @@ impl Client {
         };
         let mut notify = Some(ready);
         while !active.expired(true) {
-            let (fd, delay) = active.prepare(&self.device, sock)?;
+            let (fd, delay) = active.prepare(&self.device)?;
             active.flush(&self.device, sock)?;
             if matches!(&active.payload, Payload::Endpoint(t) if t.ready) {
                 if let Some(f) = notify.take() {
@@ -521,7 +517,7 @@ impl Client {
             let cap = active.time_until_due();
             let (network, local) = wait(sock, fd, delay.min(cap), cancel)?;
             if local {
-                active.forward_tun_packet(&self.device, sock)?;
+                active.forward_tun_packet(&self.device)?;
             }
             if network {
                 if let Some((peer, data)) = receive(sock)? {
@@ -725,7 +721,7 @@ impl Server {
                 self.active = None;
             }
             let (fd, delay) = match (&mut self.active, &self.device) {
-                (Some(active), device) => active.prepare(device, &self.sock)?,
+                (Some(active), device) => active.prepare(device)?,
                 (None, Device::Upstream(up)) => (Some(up.as_raw_fd()), TICK),
                 (None, Device::Local { .. }) => (None, TICK),
             };
@@ -744,7 +740,7 @@ impl Server {
                     }
                     Device::Local { .. } => {
                         if let Some(active) = &mut self.active {
-                            active.forward_tun_packet(&self.device, &self.sock)?;
+                            active.forward_tun_packet(&self.device)?;
                         }
                     }
                 }

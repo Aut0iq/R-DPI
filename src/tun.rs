@@ -4,7 +4,7 @@ use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
@@ -14,6 +14,14 @@ use crate::wire::MTU;
 pub struct Tun {
     file: File,
     client: Ipv4Addr,
+    client6: Ipv6Addr,
+}
+
+// The tunnel IPv6 derives from the client IPv4, so both endpoints compute the
+// same address without new configuration: fd77:9::<v4 as two hex groups>.
+pub fn tunnel_v6(client: Ipv4Addr) -> Ipv6Addr {
+    let bits = u32::from(client);
+    Ipv6Addr::new(0xfd77, 0x0009, 0, 0, 0, 0, (bits >> 16) as u16, bits as u16)
 }
 
 impl Tun {
@@ -21,7 +29,11 @@ impl Tun {
         if !client.is_private() {
             return Err(io::Error::other("expected a private client IPv4"));
         }
-        Ok(Self { file, client })
+        Ok(Self {
+            file,
+            client,
+            client6: tunnel_v6(client),
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -72,7 +84,7 @@ impl Tun {
     pub fn read(&self, from_client: bool) -> io::Result<Option<Vec<u8>>> {
         let mut packet = [0u8; MTU + 1];
         match (&self.file).read(&mut packet) {
-            Ok(n) if allowed(&packet[..n], self.client, from_client) => {
+            Ok(n) if allowed(&packet[..n], self.client, self.client6, from_client) => {
                 Ok(Some(packet[..n].to_vec()))
             }
             Ok(_) => Ok(None),
@@ -82,7 +94,7 @@ impl Tun {
     }
 
     pub fn deliver(&self, packet: &[u8], from_client: bool) -> io::Result<bool> {
-        if !allowed(packet, self.client, from_client) {
+        if !allowed(packet, self.client, self.client6, from_client) {
             return Ok(false);
         }
         match (&self.file).write(packet) {
@@ -109,6 +121,9 @@ fn checksum(data: &[u8]) -> u16 {
 // ingress validation as any other packet arriving from the tunnel, and inner
 // TCP only validates the quoted header anyway.
 pub fn fragmentation_needed(dropped: &[u8], mtu: usize) -> Option<Vec<u8>> {
+    if !dropped.is_empty() && dropped[0] >> 4 == 6 {
+        return fragmentation_needed6(dropped, mtu);
+    }
     if dropped.len() < 28 || dropped[0] != 0x45 || !(576..=MTU).contains(&mtu) {
         return None;
     }
@@ -132,7 +147,94 @@ pub fn fragmentation_needed(dropped: &[u8], mtu: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn allowed(packet: &[u8], client: Ipv4Addr, from_client: bool) -> bool {
+fn checksum_parts(a: &[u8], b: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for data in [a, b] {
+        let mut i = 0;
+        while i + 1 < data.len() {
+            sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+            i += 2;
+        }
+        if i < data.len() {
+            sum += (data[i] as u32) << 8;
+        }
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+// RFC 4443 Packet Too Big. The checksum covers the IPv6 pseudo-header, which
+// is why the ICMPv6 checksum cannot be computed over the message alone.
+fn fragmentation_needed6(dropped: &[u8], mtu: usize) -> Option<Vec<u8>> {
+    if dropped.len() < 48 || dropped[0] >> 4 != 6 || !(576..=MTU).contains(&mtu) {
+        return None;
+    }
+    let quote_len = dropped.len().min(1280 - 40 - 8);
+    let mut out = vec![0u8; 40 + 8 + quote_len];
+    out[0] = 0x60;
+    out[4..6].copy_from_slice(&((8 + quote_len) as u16).to_be_bytes());
+    out[6] = 58;
+    out[7] = 64;
+    out[8..24].copy_from_slice(&dropped[24..40]);
+    out[24..40].copy_from_slice(&dropped[8..24]);
+    out[40] = 2;
+    out[44..48].copy_from_slice(&(mtu as u32).to_be_bytes());
+    out[48..].copy_from_slice(&dropped[..quote_len]);
+    let mut pseudo = Vec::with_capacity(40);
+    pseudo.extend_from_slice(&out[8..40]);
+    pseudo.extend_from_slice(&((8 + quote_len) as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 58]);
+    let sum = checksum_parts(&pseudo, &out[40..]);
+    out[42..44].copy_from_slice(&sum.to_be_bytes());
+    Some(out)
+}
+
+fn chain_has_no_fragment(packet: &[u8]) -> bool {
+    let mut next = packet[6];
+    let mut offset = 40usize;
+    loop {
+        match next {
+            0 | 43 | 60 => {
+                if offset + 2 > packet.len() {
+                    return false;
+                }
+                let len = (packet[offset + 1] as usize + 1) * 8;
+                if offset + len > packet.len() {
+                    return false;
+                }
+                next = packet[offset];
+                offset += len;
+            }
+            44 => return false,
+            _ => return true,
+        }
+    }
+}
+
+fn public6(addr: Ipv6Addr) -> bool {
+    let seg = addr.segments();
+    addr != Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)
+        && addr != Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)
+        && seg[0] & 0xff00 != 0xff00 // not multicast
+        && seg[0] & 0xffc0 != 0xfe80 // not link-local
+        && seg[0] & 0xfe00 != 0xfc00 // not ULA, reserved for tunnel internals
+        && !(seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0xffff)
+}
+
+fn allowed(packet: &[u8], client: Ipv4Addr, client6: Ipv6Addr, from_client: bool) -> bool {
+    if !packet.is_empty() && packet[0] >> 4 == 6 {
+        if !(40..=MTU).contains(&packet.len())
+            || usize::from(u16::from_be_bytes([packet[4], packet[5]])) + 40 != packet.len()
+        {
+            return false;
+        }
+        let src = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap());
+        let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap());
+        let (inside, outside) = if from_client { (src, dst) } else { (dst, src) };
+        return inside == client6 && public6(outside) && chain_has_no_fragment(packet);
+    }
     if !(20..=MTU).contains(&packet.len())
         || packet[0] != 0x45
         || usize::from(u16::from_be_bytes([packet[2], packet[3]])) != packet.len()
@@ -189,7 +291,7 @@ mod tests {
         assert_eq!(checksum(&ptb[..20]), 0);
         assert_eq!(checksum(&ptb[20..]), 0);
         // Arriving from the tunnel it must pass the same validation as traffic.
-        assert!(allowed(&ptb, client, false));
+        assert!(allowed(&ptb, client, tunnel_v6(client), false));
         // Rejects undersized input and out-of-range MTU.
         assert!(fragmentation_needed(&inner[..20], 1300).is_none());
         assert!(fragmentation_needed(&inner, 100).is_none());
@@ -203,15 +305,85 @@ mod tests {
         p[3] = 20;
         p[12..16].copy_from_slice(&client.octets());
         p[16..20].copy_from_slice(&[198, 51, 100, 2]);
-        assert!(allowed(&p, client, true));
-        assert!(!allowed(&p, client, false));
+        let client6 = tunnel_v6(client);
+        assert!(allowed(&p, client, client6, true));
+        assert!(!allowed(&p, client, client6, false));
         p[6] = 0x20;
-        assert!(!allowed(&p, client, true));
+        assert!(!allowed(&p, client, client6, true));
         p[6] = 0;
         p[15] = 3;
-        assert!(!allowed(&p, client, true));
+        assert!(!allowed(&p, client, client6, true));
         p[15] = 2;
         p[16..20].copy_from_slice(&[169, 254, 169, 254]);
-        assert!(!allowed(&p, client, true));
+        assert!(!allowed(&p, client, client6, true));
+    }
+
+    fn v6packet(client: Ipv6Addr, outside: Ipv6Addr, payload: usize) -> Vec<u8> {
+        let mut p = vec![0u8; 40 + payload];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&(payload as u16).to_be_bytes());
+        p[6] = 6;
+        p[7] = 64;
+        p[8..24].copy_from_slice(&client.octets());
+        p[24..40].copy_from_slice(&outside.octets());
+        p
+    }
+
+    #[test]
+    fn ipv6_validation_accepts_public_and_refuses_internal_multicast_fragments() {
+        let client4 = Ipv4Addr::new(10, 77, 0, 2);
+        let client6 = tunnel_v6(client4);
+        let outside: Ipv6Addr = "2001:db8:1::2".parse().unwrap();
+        // 10.77.0.2 -> fd77:9::a4d:2
+        assert_eq!(client6, "fd77:9::a4d:2".parse::<Ipv6Addr>().unwrap());
+        let p = v6packet(client6, outside, 20);
+        assert!(allowed(&p, client4, client6, true));
+        assert!(!allowed(&p, client4, client6, false));
+        // ULA outside is refused: it belongs to tunnel internals.
+        let bad = v6packet(client6, "fd12::1".parse().unwrap(), 20);
+        assert!(!allowed(&bad, client4, client6, true));
+        // Multicast, link-local and v4-mapped outside are refused.
+        for bad in ["ff02::1", "fe80::1", "::ffff:8.8.8.8"] {
+            let p = v6packet(client6, bad.parse().unwrap(), 20);
+            assert!(!allowed(&p, client4, client6, true), "{bad}");
+        }
+        // Length mismatch is refused.
+        let mut broken = v6packet(client6, outside, 20);
+        broken[5] = 21;
+        assert!(!allowed(&broken, client4, client6, true));
+        // A fragment header anywhere in the chain is refused.
+        let mut frag = v6packet(client6, outside, 28);
+        frag[6] = 0; // hop-by-hop first
+        frag[40] = 44; // then fragment
+        frag[41] = 2; // (2+1)*8 = 24 bytes of hop-by-hop options
+        assert!(!allowed(&frag, client4, client6, true));
+        // Extension chain without fragments passes the chain check.
+        let mut clean = v6packet(client6, outside, 28);
+        clean[6] = 0;
+        clean[40] = 6; // hop-by-hop then straight to TCP
+        clean[41] = 2;
+        assert!(chain_has_no_fragment(&clean));
+    }
+
+    #[test]
+    fn fragmentation_needed6_is_valid_and_passes_ingress_validation() {
+        let client4 = Ipv4Addr::new(10, 77, 0, 2);
+        let client6 = tunnel_v6(client4);
+        let outside: Ipv6Addr = "2001:db8:1::2".parse().unwrap();
+        let inner = v6packet(client6, outside, 1280);
+        let ptb = fragmentation_needed(&inner, 1300).unwrap();
+        assert_eq!(ptb[0] >> 4, 6);
+        assert_eq!(ptb[6], 58);
+        assert_eq!(ptb[40], 2);
+        assert_eq!(u32::from_be_bytes([ptb[44], ptb[45], ptb[46], ptb[47]]), 1300);
+        // ICMPv6 checksum verifies against the pseudo-header.
+        let len = u32::from(u16::from_be_bytes([ptb[4], ptb[5]]));
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&ptb[8..40]);
+        pseudo.extend_from_slice(&len.to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 58]);
+        assert_eq!(checksum_parts(&pseudo, &ptb[40..]), 0);
+        // Passes the same ingress validation as reverse traffic.
+        assert!(allowed(&ptb, client4, client6, false));
     }
 }
