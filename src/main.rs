@@ -20,6 +20,8 @@ Common options:
   --jitter MS     random per-frame send delay 0..MS on relay legs (0 default)
   --dns IP:PORT   on c: DNS stub listen address (e.g. 127.0.0.53:53);
                   on x: upstream resolver the exit forwards to (e.g. 1.1.1.1:53)
+  --policy FILE   on c: split tunneling policy (needs --dns, UDP mode)
+  --geoip FILE    on c: plain-text country prefixes (CC CIDR lines) for the policy
 
 TCP transport options:
   --tls SNI       wrap streams in a TLS 1.3 shape with this cover name
@@ -32,6 +34,8 @@ fn parse_tcp_options(
     pad: &mut usize,
     jitter: &mut u64,
     dns: &mut Option<SocketAddr>,
+    policy: &mut Option<std::path::PathBuf>,
+    geo: &mut Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
     let mut i = 0;
     while i < options.len() {
@@ -65,6 +69,14 @@ fn parse_tcp_options(
             "--dns" => {
                 i += 1;
                 *dns = Some(address(options.get(i).ok_or("--dns needs IP:PORT")?, false)?);
+            }
+            "--policy" => {
+                i += 1;
+                *policy = Some(options.get(i).ok_or("--policy needs a file")?.into());
+            }
+            "--geoip" => {
+                i += 1;
+                *geo = Some(options.get(i).ok_or("--geoip needs a file")?.into());
             }
             "--tls" => {
                 i += 1;
@@ -119,7 +131,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut pad = rdpi::wire::PAD;
             let mut jitter = 0;
             let mut dns = None;
-            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad, &mut jitter, &mut dns)?;
+            let mut unused_p = None;
+            let mut unused_g = None;
+            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad, &mut jitter, &mut dns, &mut unused_p, &mut unused_g)?;
             let listen = address(bind, true)?;
             let exit = address(remote, false)?;
             if listen == exit {
@@ -149,7 +163,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut pad = rdpi::wire::PAD;
             let mut jitter = 0;
             let mut dns = None;
-            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad, &mut jitter, &mut dns)?;
+            let mut policy = None;
+            let mut geo = None;
+            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad, &mut jitter, &mut dns, &mut policy, &mut geo)?;
             let peer = address(addr, role == "x")?;
             let client: Ipv4Addr = ip.parse()?;
             let mut keys = session::load(role.as_bytes()[0], file)?;
@@ -161,7 +177,17 @@ fn run() -> Result<(), Box<dyn Error>> {
             match (role.as_str(), tcp) {
                 ("x", false) => node::exit(peer, tun, keys, reliable, dns)?,
                 ("x", true) => tcpnode::exit(peer, tun, keys, cfg)?,
-                ("c", false) => node::client(peer, tun, keys, reliable, dns)?,
+                ("c", false) => {
+                    let split = match &policy {
+                        Some(path) => Some(node::Split::load(
+                            path,
+                            geo.as_deref(),
+                            dev,
+                        )?),
+                        None => None,
+                    };
+                    node::client(peer, tun, keys, reliable, dns, split)?;
+                }
                 ("c", true) => tcpnode::client(peer, tun, keys, cfg)?,
                 _ => unreachable!(),
             }
