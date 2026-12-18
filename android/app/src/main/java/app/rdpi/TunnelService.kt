@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Handler
 import android.os.Looper
@@ -49,18 +50,72 @@ class TunnelService : VpnService() {
     private var cancel: ParcelFileDescriptor? = null
     @Volatile private var stopped = false
 
+    private data class Counters(val tun: Long, val total: Long, val own: Long, val at: Long)
+    private var lastCounters: Counters? = null
+    private var meterStarted = false
+
+    private fun counters(): Counters {
+        var tunRx = 0L; var tunTx = 0L; var physRx = 0L; var physTx = 0L
+        val virt = listOf("lo", "tun", "ifb", "dummy", "sit", "ip6", "gre", "erspan", "ip_vti", "veth")
+        try {
+            for (line in java.io.File("/proc/net/dev").readLines().drop(2)) {
+                val colon = line.indexOf(':')
+                if (colon < 0) continue
+                val name = line.substring(0, colon).trim()
+                val f = line.substring(colon + 1).trim().split(Regex("\\s+"))
+                if (name.startsWith("tun")) {
+                    tunRx += f[0].toLong(); tunTx += f[8].toLong()
+                } else if (virt.none { name.startsWith(it) }) {
+                    physRx += f[0].toLong(); physTx += f[8].toLong()
+                }
+            }
+        } catch (_: Exception) {}
+        val uid = android.os.Process.myUid()
+        return Counters(
+            tunRx + tunTx,
+            physRx + physTx,
+            TrafficStats.getUidRxBytes(uid) + TrafficStats.getUidTxBytes(uid),
+            System.nanoTime()
+        )
+    }
+
+    private fun speedText(now: Counters, prev: Counters): String {
+        val dt = (now.at - prev.at) / 1e9
+        if (dt <= 0) return ""
+        val vpn = ((now.tun - prev.tun) * 8 / dt)
+        val direct = (((now.total - now.own) - (prev.total - prev.own)) * 8 / dt)
+        val peak = maxOf(vpn, direct)
+        val div = if (peak >= 900_000) 1e6 else 1e3
+        val unit = if (peak >= 900_000) "Мбит/с" else "Кбит/с"
+        val f = { v: Double -> String.format(java.util.Locale("ru"), "%.1f", (v / div)).replace('.', ',') }
+        return " · VPN ↕" + f(vpn) + " · напрямую ↕" + f(maxOf(direct, 0.0)) + " " + unit
+    }
+
+    private fun meter() {
+        if (stopped) return
+        val now = counters()
+        val prev = lastCounters
+        lastCounters = now
+        if (prev != null && state.value == TunnelState.UP) {
+            val text = TunnelState.UP.label + speedText(now, prev)
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION, notification(TunnelState.UP, text))
+        }
+        main.postDelayed({ meter() }, 1500)
+    }
+
     private fun openApp() = PendingIntent.getActivity(
         this, 0, Intent(this, MainActivity::class.java),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
 
-    private fun notification(status: TunnelState): Notification {
+    private fun notification(status: TunnelState, text: String = status.label): Notification {
         val stop = PendingIntent.getService(
             this, 1, Intent(this, TunnelService::class.java).setAction(STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return Notification.Builder(this, CHANNEL)
-            .setContentTitle("R-DPI").setContentText(status.label)
+            .setContentTitle("R-DPI").setContentText(text)
             .setSmallIcon(R.drawable.ic_tunnel).setOngoing(true).setOnlyAlertOnce(true)
             .setContentIntent(openApp())
             .addAction(Notification.Action.Builder(null, "Отключить", stop).build())
@@ -91,6 +146,11 @@ class TunnelService : VpnService() {
         )
         state.value = TunnelState.DIALING
         startForeground(NOTIFICATION, notification(TunnelState.DIALING))
+        if (!meterStarted) {
+            meterStarted = true
+            lastCounters = counters()
+            main.postDelayed({ meter() }, 1500)
+        }
         val pipe = ParcelFileDescriptor.createPipe()
         cancel = pipe[1]
         worker = thread(name = "rdpi-vpn") {
