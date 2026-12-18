@@ -255,14 +255,18 @@ fn allowed(packet: &[u8], client: Ipv4Addr, client6: Ipv6Addr, from_client: bool
     } else {
         (ip(16), ip(12))
     };
+    // The tunnel inside address of X is the one private destination that is
+    // valid by design: the protocol puts its DNS/TCP service there.
+    let service = outside.octets() == crate::dns::X_INSIDE;
     inside == client
-        && !outside.is_private()
-        && !outside.is_loopback()
-        && !outside.is_link_local()
-        && !matches!(
-            outside.octets(),
-            [0, ..] | [100, 64..=127, ..] | [224..=255, ..]
-        )
+        && (service
+            || (!outside.is_private()
+                && !outside.is_loopback()
+                && !outside.is_link_local()
+                && !matches!(
+                    outside.octets(),
+                    [0, ..] | [100, 64..=127, ..] | [224..=255, ..]
+                )))
 }
 
 #[cfg(test)]

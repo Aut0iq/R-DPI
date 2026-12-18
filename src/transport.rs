@@ -10,6 +10,7 @@ const ACK_DELAY: Duration = Duration::from_millis(10);
 const KEEPALIVE: Duration = Duration::from_secs(15);
 
 struct Retry {
+    kind: Kind,
     body: Vec<u8>,
     attempts: u8,
 }
@@ -75,6 +76,7 @@ pub struct Transport {
     received_ids: BTreeSet<u64>,
     received_pns: BTreeSet<u64>,
     ack_due: Option<Instant>,
+    pub ctrl_inbox: VecDeque<Vec<u8>>,
     largest_at: Instant,
     largest_ack: u64,
     sent: BTreeMap<u64, Flight>,
@@ -107,6 +109,7 @@ impl Transport {
             received_ids: BTreeSet::new(),
             received_pns: BTreeSet::new(),
             ack_due: None,
+            ctrl_inbox: VecDeque::new(),
             largest_at: now,
             largest_ack: 0,
             sent: BTreeMap::new(),
@@ -138,6 +141,19 @@ impl Transport {
                 self.receive_base = self.receive_base.max(1);
                 self.ready = true;
                 self.probe_at = now + KEEPALIVE;
+            }
+            Kind::Ctrl if self.ready => {
+                let id = u64::from_be_bytes(body[..8].try_into().unwrap());
+                if id >= self.receive_base + WINDOW {
+                    return Ok(false);
+                }
+                if id >= self.receive_base && !self.received_ids.contains(&id) {
+                    self.ctrl_inbox.push_back(body[8..].to_vec());
+                    self.received_ids.insert(id);
+                    while self.received_ids.remove(&self.receive_base) {
+                        self.receive_base += 1;
+                    }
+                }
             }
             Kind::Ack if self.ready || self.client => {
                 let Some(ack) = Ack::parse(&body, self.end.next_pn(), self.next_id) else {
@@ -315,10 +331,11 @@ impl Transport {
     }
 
     fn send_data(&mut self, data: Retry, now: Instant) -> Option<Vec<u8>> {
-        let kind = if self.reliable { Kind::RelIp } else { Kind::Ip };
+        let kind = data.kind;
+        let reliable = self.reliable || kind == Kind::Ctrl;
         let pn = self.end.next_pn();
         let packet = self.end.seal(kind, &data.body)?;
-        if !self.reliable {
+        if !reliable {
             // shortcut: unreliable tunnels rely on inner TCP for congestion
             // control, upgrade if UDP-only traffic needs fairness
             return Some(packet);
@@ -334,7 +351,7 @@ impl Transport {
             Flight {
                 at: now,
                 bytes,
-                retry: self.reliable.then_some(data),
+                retry: reliable.then_some(data),
             },
         );
         self.in_flight += bytes;
@@ -355,9 +372,30 @@ impl Transport {
             packet = body;
             self.next_id += 1;
         }
+        let kind = if self.reliable { Kind::RelIp } else { Kind::Ip };
         self.send_data(
             Retry {
+                kind,
                 body: packet,
+                attempts: 0,
+            },
+            now,
+        )
+    }
+
+    // Reliable control message in the shared CTRL/REL_IP id space. DNS and
+    // session management use this; delivery is at-most-once, order-free.
+    pub fn ctrl(&mut self, command: &[u8], now: Instant) -> Option<Vec<u8>> {
+        if !self.ready || !self.has_credit() || self.next_id >= self.peer_base + WINDOW {
+            return None;
+        }
+        let mut body = self.next_id.to_be_bytes().to_vec();
+        body.extend_from_slice(command);
+        self.next_id += 1;
+        self.send_data(
+            Retry {
+                kind: Kind::Ctrl,
+                body,
                 attempts: 0,
             },
             now,
@@ -418,6 +456,28 @@ impl Transport {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ctrl_commands_roundtrip_reliably_in_order_of_arrival() {
+        let (left, right) = test_endpoints();
+        let mut c = Transport::new(left, true, true);
+        let mut x = Transport::new(right, false, true);
+        let start = std::time::Instant::now();
+        // drive the handshake: READY then its ack
+        let hello = c.tick(start).unwrap();
+        assert!(x.receive(&hello, start, |_| unreachable!()).unwrap());
+        let ack = x.tick(start).unwrap();
+        assert!(c.receive(&ack, start, |_| unreachable!()).unwrap());
+        assert!(c.ready && x.ready);
+        let now = start + std::time::Duration::from_millis(5);
+        let frame = c.ctrl(&[2, 0, 7, 1, 2, 3], now).unwrap();
+        assert!(x.receive(&frame, now, |_| unreachable!()).unwrap());
+        let got = x.ctrl_inbox.pop_front().unwrap();
+        assert_eq!(got, vec![2, 0, 7, 1, 2, 3]);
+        // duplicate delivery of the same reliable id is not surfaced twice
+        assert!(x.receive(&frame, now, |_| unreachable!()).is_ok());
+        assert!(x.ctrl_inbox.is_empty());
+    }
+
     use super::*;
     use crate::wire::test_endpoints;
 

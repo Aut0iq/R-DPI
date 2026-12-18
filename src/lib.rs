@@ -1,3 +1,4 @@
+pub mod dns;
 pub mod node;
 pub mod tcpnode;
 mod shape;

@@ -9,6 +9,9 @@ define CLIENT6 = fd77:9::a4d:2
 table ip proto_x {
     chain input {
         type filter hook input priority filter; policy accept;
+        # DNS/TCP fallback for truncated tunnel answers reaches the resolver
+        # on the tunnel inside address; everything else stays unreachable.
+        iifname $TUN ip daddr 10.77.0.1 tcp dport 53 accept
         iifname $TUN drop
     }
 

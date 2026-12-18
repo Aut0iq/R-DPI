@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
@@ -72,9 +72,10 @@ fn connect(peer: SocketAddr) -> io::Result<UdpSocket> {
 fn wait(
     sock: &UdpSocket,
     other: Option<RawFd>,
+    other2: Option<RawFd>,
     delay: Duration,
     cancel: Option<RawFd>,
-) -> io::Result<(bool, bool)> {
+) -> io::Result<(bool, bool, bool)> {
     let event = |fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -83,6 +84,7 @@ fn wait(
     let mut fds = [
         event(sock.as_raw_fd()),
         event(other.unwrap_or(-1)),
+        event(other2.unwrap_or(-1)),
         event(cancel.unwrap_or(-1)),
     ];
     let timeout = libc::timespec {
@@ -94,11 +96,11 @@ fn wait(
     if n < 0 {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::Interrupted {
-            return Ok((false, false));
+            return Ok((false, false, false));
         }
         return Err(error);
     }
-    if fds[2].revents != 0 {
+    if fds[3].revents != 0 {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "client stopped"));
     }
     if fds
@@ -107,7 +109,11 @@ fn wait(
     {
         return Err(io::Error::other("device or socket closed"));
     }
-    Ok((fds[0].revents != 0, fds[1].revents != 0))
+    Ok((
+        fds[0].revents != 0,
+        fds[1].revents != 0,
+        fds[2].revents != 0,
+    ))
 }
 
 fn transient(error: &io::Error) -> bool {
@@ -382,6 +388,24 @@ impl Circuit {
         Ok(())
     }
 
+    // Reliable control commands the endpoint transport accepted since the
+    // last drain. DNS rides these.
+    fn take_ctrl(&mut self) -> Vec<Vec<u8>> {
+        match &mut self.payload {
+            Payload::Endpoint(flow) => flow.ctrl_inbox.drain(..).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn send_ctrl(&mut self, device: &Device, command: &[u8]) -> io::Result<()> {
+        if let Payload::Endpoint(flow) = &mut self.payload {
+            if let Some(frame) = flow.ctrl(command, Instant::now()) {
+                self.outbound(device, &frame)?;
+            }
+        }
+        Ok(())
+    }
+
     fn forward_tun_packet(&mut self, device: &Device) -> io::Result<()> {
         let reliable = match device {
             Device::Local { reliable, .. } => *reliable,
@@ -452,6 +476,7 @@ fn dial(
             if !wait(
                 sock,
                 None,
+                None,
                 deadline.saturating_duration_since(Instant::now()),
                 cancel,
             )?
@@ -496,6 +521,7 @@ impl Client {
         sock: &UdpSocket,
         cancel: Option<RawFd>,
         ready: impl FnOnce(),
+        dns: Option<&UdpSocket>,
     ) -> io::Result<()> {
         sock.set_nonblocking(true)?;
         let Some(mut active) = dial(sock, sock.peer_addr()?, &self.device, &self.keys, cancel)?
@@ -506,6 +532,10 @@ impl Client {
             ));
         };
         let mut notify = Some(ready);
+        // tag -> (querier address, original query for SERVFAIL/TCP retry, since)
+        let mut stub_pending: HashMap<u16, (SocketAddr, Vec<u8>, Instant)> = HashMap::new();
+        let mut tag_next: u16 = 1;
+        let dns_fd = dns.map(|s| s.as_raw_fd());
         while !active.expired(true) {
             let (fd, delay) = active.prepare(&self.device)?;
             active.flush(&self.device, sock)?;
@@ -514,8 +544,23 @@ impl Client {
                     f();
                 }
             }
+            if let Some(stub) = dns {
+                let now = Instant::now();
+                let stale: Vec<u16> = stub_pending
+                    .iter()
+                    .filter(|(_, (_, _, at))| now.duration_since(*at) > Duration::from_secs(5))
+                    .map(|(tag, _)| *tag)
+                    .collect();
+                for tag in stale {
+                    if let Some((from, query, _)) = stub_pending.remove(&tag) {
+                        if let Some(fail) = crate::dns::servfail(&query) {
+                            let _ = stub.send_to(&fail, from);
+                        }
+                    }
+                }
+            }
             let cap = active.time_until_due();
-            let (network, local) = wait(sock, fd, delay.min(cap), cancel)?;
+            let (network, local, dns_event) = wait(sock, fd, dns_fd, delay.min(cap), cancel)?;
             if local {
                 active.forward_tun_packet(&self.device)?;
             }
@@ -524,16 +569,88 @@ impl Client {
                     active.inbound(&self.device, sock, peer, &data)?;
                 }
             }
+            // Answers to DNS queries riding the end-to-end channel.
+            for msg in active.take_ctrl() {
+                let Some((cmd, tag, wire)) = crate::dns::decode(&msg) else {
+                    continue;
+                };
+                if cmd != crate::dns::DNS_RESPONSE {
+                    continue;
+                }
+                let Some(stub) = dns else { continue };
+                let Some((from, query, _)) = stub_pending.remove(&tag) else {
+                    continue;
+                };
+                if crate::dns::is_truncated(wire) {
+                    // Rare big answers: retry once over DNS/TCP inside the
+                    // tunnel; the helper thread is a plain network client and
+                    // its packets reach X through the tun like any other.
+                    if let Ok(clone) = stub.try_clone() {
+                        std::thread::spawn(move || {
+                            if let Some(answer) = crate::dns::tcp_query(&query) {
+                                let _ = clone.send_to(&answer, from);
+                            }
+                        });
+                    }
+                } else {
+                    let _ = stub.send_to(wire, from);
+                }
+            }
+            if dns_event {
+                let stub = dns.unwrap();
+                loop {
+                    let mut buf = [0u8; 4096];
+                    match stub.recv_from(&mut buf) {
+                        Ok((n, from)) => {
+                            let query = buf[..n].to_vec();
+                            let is_ready =
+                                matches!(&active.payload, Payload::Endpoint(t) if t.ready);
+                            if !is_ready {
+                                // No silent fallback to the provider resolver,
+                                // ever: the honest failure is SERVFAIL.
+                                if let Some(fail) = crate::dns::servfail(&query) {
+                                    let _ = stub.send_to(&fail, from);
+                                }
+                                continue;
+                            }
+                            let tag = tag_next;
+                            tag_next = tag_next.wrapping_add(1).max(1);
+                            let cmd = crate::dns::encode(crate::dns::DNS_QUERY, tag, &query);
+                            active.send_ctrl(&self.device, &cmd)?;
+                            stub_pending.insert(tag, (from, query, Instant::now()));
+                        }
+                        Err(e) if transient(&e) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
         }
         Ok(())
     }
 }
 
-pub fn client(remote: SocketAddr, tun: Tun, keys: Keys, reliable: bool) -> io::Result<()> {
+pub fn client(
+    remote: SocketAddr,
+    tun: Tun,
+    keys: Keys,
+    reliable: bool,
+    dns: Option<SocketAddr>,
+) -> io::Result<()> {
     let client = Client::new(tun, keys, reliable);
+    // The stub listens on loopback; the system resolver is pointed at it.
+    let stub = match dns {
+        Some(bind) => {
+            let sock = UdpSocket::bind(bind)?;
+            sock.set_nonblocking(true)?;
+            eprintln!("dns stub on {bind}");
+            Some(sock)
+        }
+        None => None,
+    };
     loop {
         let sock = connect(remote)?;
-        if let Err(e) = client.run_once(&sock, None, || eprintln!("C: end-to-end session ready")) {
+        if let Err(e) = client.run_once(&sock, None, || eprintln!("C: end-to-end session ready"), stub.as_ref())
+        {
             if e.kind() != io::ErrorKind::TimedOut {
                 return Err(e);
             }
@@ -575,6 +692,11 @@ struct Server {
     pending: Option<Pending>,
     seen: VecDeque<(Instant, [u8; 32])>,
     next_init: Instant,
+    // Exit-side DNS service: connected upstream socket plus the outstanding
+    // query table keyed by the rewritten wire id.
+    dns_up: Option<UdpSocket>,
+    dns_pending: HashMap<u16, (u16, u16, Instant)>,
+    dns_next: u16,
 }
 
 impl Server {
@@ -730,7 +852,9 @@ impl Server {
                 active.flush(&self.device, &self.sock)?;
                 cap = active.time_until_due();
             }
-            let (network, local) = wait(&self.sock, fd, delay.min(cap), None)?;
+            let dns_fd = self.dns_up.as_ref().map(|s| s.as_raw_fd());
+            let (network, local, dns_event) =
+                wait(&self.sock, fd, dns_fd, delay.min(cap), None)?;
             if local {
                 match &self.device {
                     Device::Upstream(up) => {
@@ -750,11 +874,86 @@ impl Server {
                     self.front(peer, data)?;
                 }
             }
+            self.dns_sweep();
+            // Queries arriving inside the end-to-end channel.
+            if let Some(active) = &mut self.active {
+                for msg in active.take_ctrl() {
+                    let Some((cmd, tag, wire)) = crate::dns::decode(&msg) else {
+                        continue;
+                    };
+                    if cmd != crate::dns::DNS_QUERY {
+                        continue;
+                    }
+                    let Some(up) = &self.dns_up else { continue };
+                    let Some(orig) = crate::dns::id_of(wire) else { continue };
+                    let id = self.dns_next;
+                    self.dns_next = self.dns_next.wrapping_add(1);
+                    let mut wire = wire.to_vec();
+                    wire[..2].copy_from_slice(&id.to_be_bytes());
+                    if up.send(&wire).is_ok() {
+                        self.dns_pending.insert(id, (tag, orig, Instant::now()));
+                    }
+                }
+            }
+            if dns_event {
+                self.dns_upstream_incoming()?;
+            }
         }
+    }
+
+    fn dns_sweep(&mut self) {
+        let now = Instant::now();
+        self.dns_pending
+            .retain(|_, (_, _, at)| now.duration_since(*at) < Duration::from_secs(5));
+    }
+
+    fn dns_upstream_incoming(&mut self) -> io::Result<()> {
+        let mut answers = Vec::new();
+        if let Some(up) = &self.dns_up {
+            loop {
+                let mut buf = [0u8; 8192];
+                match up.recv(&mut buf) {
+                    Ok(n) => {
+                        let wire = &buf[..n];
+                        let Some(id) = crate::dns::id_of(wire) else { continue };
+                        let Some((tag, orig, _)) = self.dns_pending.remove(&id) else {
+                            continue;
+                        };
+                        let mut wire = wire.to_vec();
+                        wire[..2].copy_from_slice(&orig.to_be_bytes());
+                        answers.push((tag, wire));
+                    }
+                    Err(e) if transient(&e) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if let Some(active) = &mut self.active {
+            for (tag, wire) in answers {
+                let wire = if wire.len() > crate::dns::CTRL_CAP {
+                    // Too big for one CTRL frame: the truncation bit sends the
+                    // stub to the DNS/TCP service inside the tunnel.
+                    match crate::dns::truncated(&wire) {
+                        Some(short) => short,
+                        None => continue,
+                    }
+                } else {
+                    wire
+                };
+                let cmd = crate::dns::encode(crate::dns::DNS_RESPONSE, tag, &wire);
+                active.send_ctrl(&self.device, &cmd)?;
+            }
+        }
+        Ok(())
     }
 }
 
-fn serve(bind: SocketAddr, keys: Keys, device: Device) -> io::Result<()> {
+fn serve(
+    bind: SocketAddr,
+    keys: Keys,
+    device: Device,
+    dns_up: Option<UdpSocket>,
+) -> io::Result<()> {
     let sock = UdpSocket::bind(bind)?;
     pmtudisc(&sock);
     sock.set_nonblocking(true)?;
@@ -767,6 +966,9 @@ fn serve(bind: SocketAddr, keys: Keys, device: Device) -> io::Result<()> {
         pending: None,
         seen: VecDeque::new(),
         next_init: Instant::now(),
+        dns_up,
+        dns_pending: HashMap::new(),
+        dns_next: 1,
     }
     .run()
 }
@@ -781,10 +983,33 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys) -> io::Result<()> {
             "relay loop: exit points to local listener",
         ));
     }
-    serve(bind, keys, Device::Upstream(up))
+    serve(bind, keys, Device::Upstream(up), None)
 }
 
-pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys, reliable: bool) -> io::Result<()> {
+pub fn exit(
+    bind: SocketAddr,
+    tun: Tun,
+    keys: Keys,
+    reliable: bool,
+    dns_upstream: Option<SocketAddr>,
+) -> io::Result<()> {
+    let dns_up = match dns_upstream {
+        Some(upstream) => {
+            let sock = connect(upstream)?;
+            // Truncated-answer fallback: DNS/TCP on the tunnel inside address,
+            // reachable only through the tunnel itself. The constant matches
+            // the addressing install.sh gives rdpi0.
+            std::thread::spawn(move || {
+                let bind = SocketAddr::from((crate::dns::X_INSIDE, 53));
+                if let Err(e) = crate::dns::tcp_server(bind, upstream) {
+                    eprintln!("dns tcp service on {} failed: {e}", bind);
+                }
+            });
+            eprintln!("dns resolver via {upstream}");
+            Some(sock)
+        }
+        None => None,
+    };
     serve(
         bind,
         keys,
@@ -793,6 +1018,7 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys, reliable: bool) -> io::Resul
             client: false,
             reliable,
         },
+        dns_up,
     )
 }
 

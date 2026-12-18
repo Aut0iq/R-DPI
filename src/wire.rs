@@ -240,7 +240,7 @@ impl Channel {
             (false, 2) if len == 2 => Some(Kind::Limit),
             (true, 3) if (20..=MTU).contains(&len) => Some(Kind::Ip),
             (true, 4) if (28..=MTU + 8).contains(&len) => Some(Kind::RelIp),
-            (true, 5) if len == 9 => Some(Kind::Ctrl),
+            (true, 5) if (9..=MTU).contains(&len) => Some(Kind::Ctrl),
             (true, 6) if (29..=525).contains(&len) => Some(Kind::Ack),
             (true, 7) if len == 0 => Some(Kind::Ping),
             _ => None,

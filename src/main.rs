@@ -17,6 +17,9 @@ proto r|x|c ... --tcp   use the TCP transport instead of UDP
 
 Common options:
   --pad BYTES     padding profile on relay legs: 0 (control), 32 (base), 64 (max)
+  --jitter MS     random per-frame send delay 0..MS on relay legs (0 default)
+  --dns IP:PORT   on c: DNS stub listen address (e.g. 127.0.0.53:53);
+                  on x: upstream resolver the exit forwards to (e.g. 1.1.1.1:53)
 
 TCP transport options:
   --tls SNI       wrap streams in a TLS 1.3 shape with this cover name
@@ -28,6 +31,7 @@ fn parse_tcp_options(
     cfg: &mut tcpnode::TcpCfg,
     pad: &mut usize,
     jitter: &mut u64,
+    dns: &mut Option<SocketAddr>,
 ) -> Result<(), Box<dyn Error>> {
     let mut i = 0;
     while i < options.len() {
@@ -57,6 +61,10 @@ fn parse_tcp_options(
                     return Err("--jitter accepts at most 100 ms".into());
                 }
                 *jitter = value;
+            }
+            "--dns" => {
+                i += 1;
+                *dns = Some(address(options.get(i).ok_or("--dns needs IP:PORT")?, false)?);
             }
             "--tls" => {
                 i += 1;
@@ -110,7 +118,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             let (mut tcp, mut cfg) = (false, tcpnode::TcpCfg::default());
             let mut pad = rdpi::wire::PAD;
             let mut jitter = 0;
-            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad, &mut jitter)?;
+            let mut dns = None;
+            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad, &mut jitter, &mut dns)?;
             let listen = address(bind, true)?;
             let exit = address(remote, false)?;
             if listen == exit {
@@ -139,7 +148,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let mut pad = rdpi::wire::PAD;
             let mut jitter = 0;
-            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad, &mut jitter)?;
+            let mut dns = None;
+            parse_tcp_options(options, &mut tcp, &mut cfg, &mut pad, &mut jitter, &mut dns)?;
             let peer = address(addr, role == "x")?;
             let client: Ipv4Addr = ip.parse()?;
             let mut keys = session::load(role.as_bytes()[0], file)?;
@@ -149,9 +159,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             keys.back.jitter = jitter;
             let tun = tun::Tun::open(dev, client)?;
             match (role.as_str(), tcp) {
-                ("x", false) => node::exit(peer, tun, keys, reliable)?,
+                ("x", false) => node::exit(peer, tun, keys, reliable, dns)?,
                 ("x", true) => tcpnode::exit(peer, tun, keys, cfg)?,
-                ("c", false) => node::client(peer, tun, keys, reliable)?,
+                ("c", false) => node::client(peer, tun, keys, reliable, dns)?,
                 ("c", true) => tcpnode::client(peer, tun, keys, cfg)?,
                 _ => unreachable!(),
             }

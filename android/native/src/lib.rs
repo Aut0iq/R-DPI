@@ -53,7 +53,7 @@ pub extern "system" fn Java_app_rdpi_NativeClient_run(
     } else {
         Client::new(tun, keys, false).run_once(&UdpSocket::from(socket), Some(cancel), || {
             let _ = env.call_method(&receiver, "onReady", "()V", &[]);
-        })
+        }, None)
     };
     match result {
         Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
