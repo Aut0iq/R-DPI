@@ -1,34 +1,34 @@
 import socket, sys, time
+# udpblast.py: receiver mode counts packets; sender mode floods fixed-rate
+# recv: udpblast.py recv PORT SECONDS
+# send: udpblast.py send HOST PORT RATE_MBPS SECONDS
 mode = sys.argv[1]
-if mode == 'recv':
-    port = int(sys.argv[2])
+if mode == "recv":
+    port, secs = int(sys.argv[2]), float(sys.argv[3])
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(('0.0.0.0', port))
-    s.settimeout(6)
+    s.bind(("0.0.0.0", port))
+    s.settimeout(2)
+    end = time.monotonic() + secs
     total = cnt = 0
-    try:
-        while True:
-            data, _ = s.recvfrom(2048)
+    while time.monotonic() < end:
+        try:
+            data, _ = s.recvfrom(65535)
             total += len(data); cnt += 1
-    except socket.timeout:
-        pass
-    print(f'port {port}: got {cnt} pkts {total} bytes', flush=True)
+        except socket.timeout:
+            pass
+    print(f"recv: {cnt} pkts, {total*8/secs/1e6:.2f} Mbps")
 else:
-    host, port, rate_mb = sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
+    host, port, mbps, secs = sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    payload = bytes(1280)
-    per_sec = rate_mb * 1e6 / 1280.0
-    burst = max(1, int(per_sec / 100))
-    period = burst / per_sec
-    end = time.time() + 5
+    payload = bytes(1200)
+    end = time.monotonic() + secs
+    interval = len(payload)*8/(mbps*1e6)
     cnt = 0
-    nxt = time.time()
-    while time.time() < end:
-        for _ in range(burst):
-            s.sendto(payload, (host, port))
-            cnt += 1
-        nxt += period
-        d = nxt - time.time()
-        if d > 0:
-            time.sleep(d)
-    print(f'sent {cnt}', flush=True)
+    nxt = time.monotonic()
+    while time.monotonic() < end:
+        s.sendto(payload, (host, port))
+        cnt += 1
+        nxt += interval
+        d = nxt - time.monotonic()
+        if d > 0: time.sleep(d)
+    print(f"sent {cnt}")
