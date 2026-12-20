@@ -378,7 +378,13 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys, cfg: TcpCfg) -> io:
     let mut stage = Stage::Idle;
     let mut fresh: Option<(Pipe, Instant)> = None;
     loop {
-        up.ensure();
+        // Dial upstream only with a client hello in hand: X handshakes
+        // exclusively on brand-new connections, so a pre-dialed hot pipe
+        // can never serve a client. Idle pre-dialing only feeds the
+        // FRESH_TTL cover splice and self-sustains a 5s churn cycle.
+        if matches!(stage, Stage::WaitUpstream { .. }) {
+            up.ensure();
+        }
         if let Some((_, since)) = &fresh {
             if since.elapsed() >= FRESH_TTL {
                 match (fresh.take(), &cfg.cover) {
