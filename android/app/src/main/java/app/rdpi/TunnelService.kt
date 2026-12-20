@@ -5,7 +5,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
-import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -51,45 +50,45 @@ class TunnelService : VpnService() {
     private var cancel: ParcelFileDescriptor? = null
     @Volatile private var stopped = false
 
-    private data class Counters(val tun: Long, val total: Long, val own: Long, val at: Long)
+    // tun RX/TX are kernel-side counters: RX is what the app injected back
+    // (user download), TX is what the kernel routed into the tunnel (upload).
+    // Physical-minus-uid subtraction for a "direct" shoulder was dropped: the
+    // two accounting systems never match, so the difference was pure noise.
+    private data class Counters(val rx: Long, val tx: Long, val at: Long)
     private var lastCounters: Counters? = null
+    private var smoothRx = 0.0
+    private var smoothTx = 0.0
     private var meterStarted = false
 
     private fun counters(): Counters {
-        var tunRx = 0L; var tunTx = 0L; var physRx = 0L; var physTx = 0L
-        val virt = listOf("lo", "tun", "ifb", "dummy", "sit", "ip6", "gre", "erspan", "ip_vti", "veth")
+        var rx = 0L; var tx = 0L
         try {
             for (line in java.io.File("/proc/net/dev").readLines().drop(2)) {
                 val colon = line.indexOf(':')
                 if (colon < 0) continue
                 val name = line.substring(0, colon).trim()
+                if (!name.startsWith("tun")) continue
                 val f = line.substring(colon + 1).trim().split(Regex("\\s+"))
-                if (name.startsWith("tun")) {
-                    tunRx += f[0].toLong(); tunTx += f[8].toLong()
-                } else if (virt.none { name.startsWith(it) }) {
-                    physRx += f[0].toLong(); physTx += f[8].toLong()
-                }
+                rx += f[0].toLong(); tx += f[8].toLong()
             }
         } catch (_: Exception) {}
-        val uid = android.os.Process.myUid()
-        return Counters(
-            tunRx + tunTx,
-            physRx + physTx,
-            TrafficStats.getUidRxBytes(uid) + TrafficStats.getUidTxBytes(uid),
-            System.nanoTime()
-        )
+        return Counters(rx, tx, System.nanoTime())
     }
 
     private fun speedText(now: Counters, prev: Counters): String {
         val dt = (now.at - prev.at) / 1e9
         if (dt <= 0) return ""
-        val vpn = ((now.tun - prev.tun) * 8 / dt)
-        val direct = (((now.total - now.own) - (prev.total - prev.own)) * 8 / dt)
-        val peak = maxOf(vpn, direct)
+        // EMA over the 1.5 s samples: kills single-sample jitter, stays
+        // responsive to real speedtest-scale changes within seconds.
+        val sampleRx = (now.rx - prev.rx) * 8 / dt
+        val sampleTx = (now.tx - prev.tx) * 8 / dt
+        smoothRx = if (smoothRx == 0.0) sampleRx else smoothRx * 0.5 + sampleRx * 0.5
+        smoothTx = if (smoothTx == 0.0) sampleTx else smoothTx * 0.5 + sampleTx * 0.5
+        val peak = maxOf(smoothRx, smoothTx)
         val div = if (peak >= 900_000) 1e6 else 1e3
         val unit = if (peak >= 900_000) "Мбит/с" else "Кбит/с"
         val f = { v: Double -> String.format(java.util.Locale("ru"), "%.1f", (v / div)).replace('.', ',') }
-        return " · VPN ↕" + f(vpn) + " · напрямую ↕" + f(maxOf(direct, 0.0)) + " " + unit
+        return " · ↓" + f(smoothRx) + " ↑" + f(smoothTx) + " " + unit
     }
 
     private fun meter() {
