@@ -11,6 +11,16 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use crate::wire::MTU;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Byte-level accounting at the tun fd itself: Android seals /proc/net from
+// apps and netd does not track live traffic on tun interfaces, so the only
+// honest speedometer left is the one at the source. TUN_FD_READ is upload
+// (kernel handed packets into the tunnel), TUN_FD_WRITTEN is download
+// (packets injected back towards the user).
+pub static TUN_FD_READ: AtomicU64 = AtomicU64::new(0);
+pub static TUN_FD_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
 pub struct Tun {
     file: File,
     client: Ipv4Addr,
@@ -83,13 +93,16 @@ impl Tun {
 
     pub fn read(&self, from_client: bool) -> io::Result<Option<Vec<u8>>> {
         let mut packet = [0u8; MTU + 1];
-        match (&self.file).read(&mut packet) {
-            Ok(n) if allowed(&packet[..n], self.client, self.client6, from_client) => {
-                Ok(Some(packet[..n].to_vec()))
-            }
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(e) => Err(e),
+        let n = match (&self.file).read(&mut packet) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        TUN_FD_READ.fetch_add(n as u64, Ordering::Relaxed);
+        if allowed(&packet[..n], self.client, self.client6, from_client) {
+            Ok(Some(packet[..n].to_vec()))
+        } else {
+            Ok(None)
         }
     }
 
@@ -98,7 +111,10 @@ impl Tun {
             return Ok(false);
         }
         match (&self.file).write(packet) {
-            Ok(n) => Ok(n == packet.len()),
+            Ok(n) => {
+                TUN_FD_WRITTEN.fetch_add(n as u64, Ordering::Relaxed);
+                Ok(n == packet.len())
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
             Err(e) => Err(e),
         }

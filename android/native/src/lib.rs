@@ -5,8 +5,10 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JObject, JString};
-use jni::sys::jint;
+use jni::sys::{jint, jlong};
 use rdpi::{node::Client, session, tcpnode::{StreamClient, TcpCfg}, tun::Tun};
+use rdpi::tun::{TUN_FD_READ, TUN_FD_WRITTEN};
+use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
 
 fn duplicate(fd: jint) -> io::Result<OwnedFd> {
@@ -61,4 +63,14 @@ pub extern "system" fn Java_app_rdpi_NativeClient_run(
         Ok(()) => 2,
         Err(_) => 3,
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_rdpi_NativeClient_tunRead(_env: JNIEnv, _obj: JObject) -> jlong {
+    TUN_FD_READ.load(Ordering::Relaxed) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_rdpi_NativeClient_tunWritten(_env: JNIEnv, _obj: JObject) -> jlong {
+    TUN_FD_WRITTEN.load(Ordering::Relaxed) as jlong
 }
