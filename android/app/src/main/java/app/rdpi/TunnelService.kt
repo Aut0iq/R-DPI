@@ -57,6 +57,8 @@ class TunnelService : VpnService() {
     // traffic (split rules, disallowed apps). Both are monotonic counters
     // since boot sampled in the same tick, so the delta subtraction is exact;
     // per-cpu accounting batching only jitters and is absorbed by the EMA.
+    // Below API 31 there is no per-interface stats API left to an app, so the
+    // meter simply reads zeros — acceptable, split tunneling needs 33 anyway.
     private data class Counters(
         val rx: Long, val tx: Long,
         val prx: Long, val ptx: Long,
@@ -67,20 +69,32 @@ class TunnelService : VpnService() {
     private val smooth = DoubleArray(4)
     private var meterGen = 0
 
+    // /proc/net is sealed for untrusted apps since Android 10, so interface
+    // counters come from the official per-interface TrafficStats API (31+)
+    // over the networks ConnectivityManager itself reports — the transport
+    // type classifies the leg, no interface-name guessing. Networks without
+    // a transport we count (WiFi Aware, WiFi Direct, ePDG voice) are skipped:
+    // they carry no user payload worth displaying.
     private fun counters(): Counters {
         var rx = 0L; var tx = 0L
         var prx = 0L; var ptx = 0L
-        try {
-            for (line in java.io.File("/proc/net/dev").readLines().drop(2)) {
-                val colon = line.indexOf(':')
-                if (colon < 0) continue
-                val name = line.substring(0, colon).trim()
-                if (name == "lo" || name.startsWith("dummy") || name.startsWith("veth")) continue
-                val f = line.substring(colon + 1).trim().split(Regex("\\s+"))
-                val irx = f[0].toLong(); val itx = f[8].toLong()
-                if (name.startsWith("tun")) { rx += irx; tx += itx } else { prx += irx; ptx += itx }
+        if (Build.VERSION.SDK_INT >= 31) {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                val iface = cm.getLinkProperties(net)?.interfaceName ?: continue
+                val irx = android.net.TrafficStats.getRxBytes(iface)
+                val itx = android.net.TrafficStats.getTxBytes(iface)
+                if (irx < 0 || itx < 0) continue
+                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    rx += irx; tx += itx
+                } else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    prx += irx; ptx += itx
+                }
             }
-        } catch (_: Exception) {}
+        }
         val uid = android.os.Process.myUid()
         val ownRx = android.net.TrafficStats.getUidRxBytes(uid)
         val ownTx = android.net.TrafficStats.getUidTxBytes(uid)
