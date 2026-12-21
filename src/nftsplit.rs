@@ -65,6 +65,7 @@ pub fn render(snap: &SnapshotRender) -> String {
     out.push_str("    meta l4proto { udp, tcp } th dport { 53, 853 } ip daddr != { 127.0.0.0/8, 10.77.0.1 } reject\n");
     // aliases carry their decision in the dynamic map
     out.push_str("    meta mark set ip daddr map @alias_act\n");
+    out.push_str("    meta mark 0x73 reject\n");
     out.push_str("    meta mark != 0 ct mark set meta mark return\n");
     // the tunnel inside resolver is always tunnelled, whatever the default is
     out.push_str("    ip daddr 10.77.0.1 meta mark set 0x71 ct mark set 0x71 return\n");
@@ -133,8 +134,13 @@ pub fn apply(ruleset: &str) -> std::io::Result<()> {
 
 // Merge dynamic alias elements into the live table.
 pub fn add_alias_elements(entries: &[(Ipv4Addr, Ipv4Addr, Action)]) -> std::io::Result<()> {
+    if entries.is_empty() { return Ok(()); }
+    run_nft(&alias_script(entries))
+}
+
+pub fn alias_script(entries: &[(Ipv4Addr, Ipv4Addr, Action)]) -> String {
     if entries.is_empty() {
-        return Ok(());
+        return String::new();
     }
     let real: Vec<String> = entries
         .iter()
@@ -144,12 +150,11 @@ pub fn add_alias_elements(entries: &[(Ipv4Addr, Ipv4Addr, Action)]) -> std::io::
         .iter()
         .map(|(a, _, act)| format!("{a} : 0x{:x}", mark_of(*act)))
         .collect();
-    let script = format!(
+    format!(
         "add element ip rdpi_c alias_real {{ {} }}\nadd element ip rdpi_c alias_act {{ {} }}\n",
         real.join(", "),
         act.join(", ")
-    );
-    run_nft(&script)
+    )
 }
 
 pub fn run_script(script: &str) -> std::io::Result<()> {

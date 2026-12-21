@@ -163,15 +163,6 @@ pub fn server_hello() -> Vec<u8> {
     rec
 }
 
-// One application-data record around payload bytes.
-pub fn wrap_record(payload: &[u8]) -> impl Iterator<Item = u8> + use<'_> {
-    let len = payload.len() as u16;
-    [0x17, 0x03, 0x03]
-        .into_iter()
-        .chain(len.to_be_bytes())
-        .chain(payload.iter().copied())
-}
-
 pub fn valid_record_header(header: &[u8; 5]) -> io::Result<usize> {
     if header[0] != 0x17 {
         return Err(io::Error::other("not a TLS data record"));

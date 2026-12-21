@@ -131,9 +131,9 @@ impl Transport {
         &mut self,
         bytes: &[u8],
         now: Instant,
-        deliver: impl FnOnce(&[u8]) -> io::Result<bool>,
+        deliver: impl FnOnce(&mut [u8]) -> io::Result<bool>,
     ) -> io::Result<bool> {
-        let Some(Frame { kind, pn, body }) = self.end.open(bytes) else {
+        let Some(Frame { kind, pn, mut body }) = self.end.open(bytes) else {
             return Ok(false);
         };
         match kind {
@@ -167,7 +167,7 @@ impl Transport {
                 return Ok(true);
             }
             Kind::Ip if self.ready => {
-                if !deliver(&body)? {
+                if !deliver(&mut body)? {
                     return Ok(false);
                 }
             }
@@ -177,7 +177,7 @@ impl Transport {
                     return Ok(false);
                 }
                 if id >= self.receive_base && !self.received_ids.contains(&id) {
-                    if !deliver(&body[8..])? {
+                    if !deliver(&mut body[8..])? {
                         return Ok(false);
                     }
                     self.received_ids.insert(id);
@@ -500,7 +500,7 @@ mod tests {
         let old = c.ip(vec![1; 20], now).unwrap();
         let new = c.ip(vec![2; 20], now).unwrap();
         let mut delivered = Vec::new();
-        let mut accept = |ip: &[u8]| {
+        let mut accept = |ip: &mut [u8]| {
             delivered.push(ip[0]);
             Ok(true)
         };

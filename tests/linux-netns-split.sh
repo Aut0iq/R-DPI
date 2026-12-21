@@ -44,7 +44,7 @@ done
 ip -n c addr add 10.77.0.2/30 dev proto0
 ip -n x addr add 10.77.0.1/30 dev proto0
 ip netns exec x sysctl -qw net.ipv4.ip_forward=1
-ip netns exec x nft -f /mnt/f/Proto/linux/exit.nft
+ip netns exec x nft -f "$(dirname "$0")/../linux/exit.nft"
 
 # client reaches the world through r's namespace when going DIRECT
 ip -n c route add default via 10.1.0.1
@@ -77,6 +77,19 @@ def answer(query, ip):
     out += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4) + bytes(ip)
     return bytes(out)
 
+def tcp_upstream():
+    listener = socket.socket()
+    listener.bind(("198.51.100.2", 5300))
+    listener.listen()
+    while True:
+        conn, _ = listener.accept()
+        with conn, conn.makefile("rb") as reader:
+            size = int.from_bytes(reader.read(2), "big")
+            response = answer(reader.read(size), [198, 51, 100, 2])
+            conn.sendall(len(response).to_bytes(2, "big") + response)
+
+import threading
+threading.Thread(target=tcp_upstream, daemon=True).start()
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind(("198.51.100.2", 5300))
 print("upstream ready", flush=True)
@@ -86,7 +99,9 @@ while True:
     if b"direct" in q:
         sock.sendto(answer(data, [10, 1, 0, 1]), addr)
     elif b"tunnel" in q:
-        sock.sendto(answer(data, [198, 51, 100, 2]), addr)
+        truncated = bytearray(data)
+        truncated[2] |= 0x82
+        sock.sendto(truncated, addr)
 PY
 
 # target services: one on R (direct-visible), one on testpeer (tunnel-only)

@@ -124,6 +124,7 @@ fn address(text: &str, listen: bool) -> Result<SocketAddr, Box<dyn Error>> {
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd] if cmd == "--version" => println!("R-DPI {}", env!("CARGO_PKG_VERSION")),
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{USAGE}"),
         [cmd, dir] if cmd == "init" => session::generate(dir)?,
         [role, file, bind, remote, options @ ..] if role == "r" => {

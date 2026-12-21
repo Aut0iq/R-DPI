@@ -123,6 +123,7 @@ conn, peer = listener.accept()
 assert peer[0] == "198.51.100.1"
 with conn:
     conn.settimeout(10)
+    conn.sendall(bytes(65536))
     digest = hashlib.sha256()
     while block := conn.recv(16384):
         digest.update(block)
@@ -134,7 +135,8 @@ import hashlib
 import os
 import socket
 
-data = os.urandom(int(os.environ.get("UDP_SIZE", "1330")))
+udp_size = int(os.environ.get("UDP_SIZE", "1330"))
+data = os.urandom(udp_size)
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     sock.settimeout(0.25)
     for _ in range(40):
@@ -170,10 +172,12 @@ print("IPv6 UDP 640 bytes + TCP 128 KiB verified")
 
 data = os.urandom(256 * 1024)
 with socket.create_connection(("198.51.100.2", 9001), timeout=10) as conn:
+    reader = conn.makefile("rb")
+    assert reader.read(65536) == bytes(65536)
     conn.sendall(data)
     conn.shutdown(socket.SHUT_WR)
-    assert conn.recv(32, socket.MSG_WAITALL) == hashlib.sha256(data).digest()
-print("UDP 1330 bytes + TCP 256 KiB verified")
+    assert reader.read(32) == hashlib.sha256(data).digest()
+print(f"UDP {udp_size} bytes + TCP 256 KiB up / 64 KiB down verified")
 PY
 wait "$target"
 ip netns exec c ping -4 -q -c 3 -W 2 198.51.100.2

@@ -150,6 +150,11 @@ fn send(sock: &UdpSocket, to: Option<SocketAddr>, data: &[u8]) -> io::Result<()>
     }
 }
 
+fn wire_limit(sock: &UdpSocket) -> usize {
+    let header = if sock.local_addr().is_ok_and(|a| a.is_ipv6()) { 48 } else { 28 };
+    socket_mtu(sock).map_or(MAX_WIRE, |mtu| mtu.saturating_sub(header).clamp(256, MAX_WIRE))
+}
+
 fn shrink(sock: &UdpSocket, limit: &mut usize, failed: usize) {
     let header = if sock.local_addr().map(|a| a.is_ipv4()).unwrap_or(true) {
         28
@@ -212,8 +217,16 @@ impl Circuit {
             payload,
             created: now,
             last_in: now,
-            front_limit: MAX_WIRE,
-            back_limit: MAX_WIRE,
+            // Shared listeners are unconnected. Look up their peer route once,
+            // without sending any probe. Android must use its protected fd.
+            front_limit: match device {
+                Device::Local { client: true, .. } => MAX_WIRE,
+                _ => connect(peer).map_or(MAX_WIRE, |s| wire_limit(&s)),
+            },
+            back_limit: match device {
+                Device::Upstream(up) => wire_limit(up),
+                _ => MAX_WIRE,
+            },
             peer_limit: usize::MAX,
             limit_sent: None,
             queue: VecDeque::new(),
@@ -239,6 +252,9 @@ impl Circuit {
     // time_until_due() right before waiting so just-enqueued frames still cap
     // the poll timeout.
     fn flush(&mut self, device: &Device, listener: &UdpSocket) -> io::Result<()> {
+        if self.front_limit.min(self.back_limit) < MAX_WIRE && self.limit_sent.is_none() {
+            self.offer_limit(listener, device)?;
+        }
         loop {
             match self.queue.front() {
                 None => return Ok(()),
@@ -256,8 +272,7 @@ impl Circuit {
             };
             if let Err(e) = result {
                 if e.raw_os_error() == Some(libc::EMSGSIZE) {
-                    // The size checks at enqueue time already emit LIMIT; here
-                    // the ceiling just tightens so following frames conform.
+                    self.limit_sent = None;
                     if up {
                         if let Device::Upstream(sock) = device {
                             shrink(sock, &mut self.back_limit, bytes.len());
@@ -277,7 +292,7 @@ impl Circuit {
         let rel = if reliable { 8 } else { 0 };
         let own = self
             .front_limit
-            .saturating_sub(27 + self.front.pad_max() + 27 + rel);
+            .saturating_sub(27 + 27 + rel);
         let learned = self.peer_limit.saturating_sub(27 + rel);
         own.min(learned).min(crate::wire::MTU)
     }
@@ -290,22 +305,23 @@ impl Circuit {
             || matches!(&self.payload, Payload::Endpoint(t) if t.failed)
     }
 
-    // Tell the downstream client the largest opaque body the forward path can
-    // still carry. Rate-limited: a broken peer must not turn drops into floods.
-    fn offer_limit(&mut self, listener: &UdpSocket, pad: usize) -> io::Result<()> {
-        if self
-            .limit_sent
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
-        {
+    // Send the bottleneck to both endpoints before forwarding the first
+    // data burst and again on oversize. Padding only uses spare wire space.
+    fn offer_limit(&mut self, listener: &UdpSocket, device: &Device) -> io::Result<()> {
+        let (Payload::Transit(back), Device::Upstream(up)) = (&mut self.payload, device) else {
+            return Ok(());
+        };
+        let limit = self.front_limit.min(self.back_limit);
+        if limit == MAX_WIRE || self.limit_sent.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
             return Ok(());
         }
         self.limit_sent = Some(Instant::now());
-        let value = self
-            .back_limit
-            .saturating_sub(27 + pad)
-            .min(u16::MAX as usize) as u16;
-        if let Some(frame) = self.front.seal(Kind::Limit, &value.to_be_bytes()) {
+        let value = ((limit - 27) as u16).to_be_bytes();
+        if let Some(frame) = self.front.seal(Kind::Limit, &value) {
             send(listener, Some(self.peer), &frame)?;
+        }
+        if let Some(frame) = back.seal(Kind::Limit, &value) {
+            send(up, None, &frame)?;
         }
         Ok(())
     }
@@ -329,27 +345,33 @@ impl Circuit {
             if matches!(self.payload, Payload::Endpoint(_)) {
                 let value = u16::from_be_bytes([outer.body[0], outer.body[1]]) as usize;
                 self.peer_limit = self.peer_limit.min(value);
+                return Ok(true);
             }
-            return Ok(true);
+            return Ok(false);
         }
+        let cap = match device {
+            Device::Local { reliable, tun, .. } => self.inner_mtu(*reliable).min(tun.mtu),
+            _ => 0,
+        };
         let ok = match (&mut self.payload, device) {
-            (Payload::Transit(back), Device::Upstream(up)) => {
+            (Payload::Transit(back), Device::Upstream(_)) => {
                 // R never has an E profile. The authenticated body is copied unchanged.
-                let back_pad = back.pad_max();
                 let jitter = back.jitter_ns();
-                let Some(packet) = back.seal(Kind::Relay, &outer.body) else {
+                let Some(packet) = back.seal_with_limit(Kind::Relay, &outer.body, self.back_limit) else {
                     return Ok(false);
                 };
-                let _ = up;
                 if packet.len() > self.back_limit {
-                    self.offer_limit(listener, back_pad)?;
+                    self.offer_limit(listener, device)?;
                     return Ok(true);
                 }
                 self.enqueue(packet, true, jitter);
                 true
             }
             (Payload::Endpoint(flow), Device::Local { tun, client, .. }) => {
-                flow.receive(&outer.body, Instant::now(), |p| tun.deliver(p, !client))?
+                flow.receive(&outer.body, Instant::now(), |p| {
+                    crate::tun::clamp_mss(p, cap);
+                    tun.deliver(p, !client)
+                })?
             }
             _ => unreachable!(),
         };
@@ -359,29 +381,12 @@ impl Circuit {
         Ok(ok)
     }
 
-    fn outbound(&mut self, device: &Device, inner: &[u8]) -> io::Result<()> {
+    fn outbound(&mut self, inner: &[u8]) -> io::Result<()> {
         let jitter = self.front.jitter_ns();
-        let Some(msg) = self.front.seal(Kind::Relay, inner) else {
+        let Some(msg) = self.front.seal_with_limit(Kind::Relay, inner, self.front_limit) else {
             return Ok(());
         };
         if msg.len() > self.front_limit {
-            // Reverse-path drop: the relay warns X; endpoints just drop, their
-            // own inner ceiling should have prevented this once it settles.
-            if let (Payload::Transit(back), Device::Upstream(up)) = (&mut self.payload, device) {
-                if self
-                    .limit_sent
-                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
-                {
-                    self.limit_sent = Some(Instant::now());
-                    let value = self
-                        .front_limit
-                        .saturating_sub(27 + self.front.pad_max())
-                        .min(u16::MAX as usize) as u16;
-                    if let Some(frame) = back.seal(Kind::Limit, &value.to_be_bytes()) {
-                        send(up, None, &frame)?;
-                    }
-                }
-            }
             return Ok(());
         }
         self.enqueue(msg, false, jitter);
@@ -397,10 +402,10 @@ impl Circuit {
         }
     }
 
-    fn send_ctrl(&mut self, device: &Device, command: &[u8]) -> io::Result<()> {
+    fn send_ctrl(&mut self, command: &[u8]) -> io::Result<()> {
         if let Payload::Endpoint(flow) = &mut self.payload {
             if let Some(frame) = flow.ctrl(command, Instant::now()) {
-                self.outbound(device, &frame)?;
+                self.outbound(&frame)?;
             }
         }
         Ok(())
@@ -415,21 +420,16 @@ impl Circuit {
         if let (Payload::Endpoint(flow), Device::Local { tun, client, .. }) =
             (&mut self.payload, device)
         {
-            if let Some(ip) = tun.read(*client)? {
+            if let Some(mut ip) = tun.read(*client)? {
                 if ip.len() > cap {
-                    // Router behavior at the tunnel boundary: the client learns
-                    // the real MTU and its TCP clamps MSS, fixing both ways.
-                    // On X there is no way to reach the internet sender, so
-                    // oversized reverse packets are simply dropped.
-                    if *client {
-                        if let Some(ptb) = crate::tun::fragmentation_needed(&ip, cap) {
-                            let _ = tun.deliver(&ptb, false);
-                        }
+                    if let Some(ptb) = crate::tun::fragmentation_needed(&ip, cap) {
+                        let _ = tun.deliver(&ptb, !client);
                     }
                     return Ok(());
                 }
+                crate::tun::clamp_mss(&mut ip, cap.min(tun.mtu));
                 if let Some(inner) = flow.ip(ip, Instant::now()) {
-                    self.outbound(device, &inner)?;
+                    self.outbound(&inner)?;
                 }
             }
         }
@@ -445,7 +445,7 @@ impl Circuit {
                 let fd = flow.can_read(now).then(|| tun.fd());
                 let delay = flow.wait(now);
                 if let Some(msg) = next {
-                    self.outbound(device, &msg)?;
+                    self.outbound(&msg)?;
                 }
                 Ok((fd, delay))
             }
@@ -493,7 +493,9 @@ fn dial(
             let Some((back, _)) = keys.back.finish(&mut e, &e2) else {
                 return Ok(None);
             };
-            return Ok(Some(Circuit::new(remote, front, back, device)));
+            let mut circuit = Circuit::new(remote, front, back, device);
+            circuit.front_limit = wire_limit(sock);
+            return Ok(Some(circuit));
         }
     }
     Ok(None)
@@ -508,6 +510,7 @@ pub struct Split {
     policy_path: std::path::PathBuf,
     geo_path: Option<std::path::PathBuf>,
     mtime: Option<std::time::SystemTime>,
+    next_check: Instant,
 }
 
 impl Split {
@@ -538,6 +541,7 @@ impl Split {
             policy_path: policy.to_path_buf(),
             geo_path: geo.map(|p| p.to_path_buf()),
             mtime,
+            next_check: Instant::now(),
         })
     }
 
@@ -584,9 +588,12 @@ impl Split {
     }
 
     // Periodic upkeep: expire dead aliases out of the nft maps, reload the
-    // policy when its file changed. Cheap enough to run every loop tick.
+    // policy when its file changed, independently of the packet rate.
     fn upkeep(&mut self) {
-        let expired = self.pool.sweep(Instant::now());
+        let now = Instant::now();
+        if now < self.next_check { return; }
+        self.next_check = now + Duration::from_secs(1);
+        let expired = self.pool.sweep(now);
         if !expired.is_empty() {
             let script = format!(
                 "delete element ip rdpi_c alias_real {{ {} }}
@@ -602,8 +609,13 @@ delete element ip rdpi_c alias_act {{ {} }}
             .and_then(|m| m.modified())
             .ok();
         if now_mtime.is_some() && now_mtime != self.mtime {
-            self.mtime = now_mtime;
-            let _ = self.reload();
+            match self.reload() {
+                Ok(()) => self.mtime = now_mtime,
+                Err(e) => {
+                    eprintln!("split: cannot reload policy, keeping current rules: {e}");
+                    self.next_check = now + Duration::from_secs(5);
+                }
+            }
         }
     }
 
@@ -611,9 +623,8 @@ delete element ip rdpi_c alias_act {{ {} }}
         let text = std::fs::read_to_string(&self.policy_path)?;
         let mut snap = crate::policy::parse(&text).map_err(|e| io::Error::other(e.0))?;
         if let Some(g) = &self.geo_path {
-            if let Ok(gtext) = std::fs::read_to_string(g) {
-                let _ = crate::policy::load_geo(&mut snap, &gtext);
-            }
+            let gtext = std::fs::read_to_string(g)?;
+            crate::policy::load_geo(&mut snap, &gtext).map_err(|e| io::Error::other(e.0))?;
         }
         let render = crate::nftsplit::SnapshotRender {
             manual: snap.manual_sorted(),
@@ -621,9 +632,8 @@ delete element ip rdpi_c alias_act {{ {} }}
             geo_other: snap.geo_split().1,
             default_action: snap.default_action,
         };
-        crate::nftsplit::apply(&crate::nftsplit::render(&render))?;
-        // the rebuild wiped dynamic elements: re-decide and re-install every
-        // live binding, as the spec's snapshot procedure requires
+        // The new policy and every live alias must switch in one transaction.
+        let mut script = crate::nftsplit::render(&render);
         let entries: Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr, crate::policy::Action)> = self
             .pool
             .entries()
@@ -632,7 +642,8 @@ delete element ip rdpi_c alias_act {{ {} }}
                 (alias, b.real, action)
             })
             .collect();
-        crate::nftsplit::add_alias_elements(&entries)?;
+        script.push_str(&crate::nftsplit::alias_script(&entries));
+        crate::nftsplit::apply(&script)?;
         self.snap = snap;
         eprintln!("split: policy reloaded");
         Ok(())
@@ -664,6 +675,7 @@ impl Client {
         dns: Option<&UdpSocket>,
         mut split: Option<&mut Split>,
     ) -> io::Result<()> {
+        pmtudisc(sock);
         sock.set_nonblocking(true)?;
         let Some(mut active) = dial(sock, sock.peer_addr()?, &self.device, &self.keys, cancel)?
         else {
@@ -676,6 +688,10 @@ impl Client {
         // tag -> (querier address, original query for SERVFAIL/TCP retry, since)
         let mut stub_pending: HashMap<u16, (SocketAddr, Vec<u8>, Instant)> = HashMap::new();
         let mut tag_next: u16 = 1;
+        // Only this loop owns the split policy and its alias pool. TCP workers
+        // return results here so large answers receive the same treatment.
+        let (answers, completed) = std::sync::mpsc::channel::<(SocketAddr, Vec<u8>, Option<Vec<u8>>)>();
+        let mut in_flight = 0usize;
         let dns_fd = dns.map(|s| s.as_raw_fd());
         while !active.expired(true) {
             let (fd, delay) = active.prepare(&self.device)?;
@@ -689,6 +705,19 @@ impl Client {
                 s.upkeep();
             }
             if let Some(stub) = dns {
+                for (from, query, response) in completed.try_iter() {
+                    in_flight -= 1;
+                    let wire = match response {
+                        Some(wire) => match split.as_deref_mut() {
+                            Some(s) => Some(s.process_response(&query, &wire)),
+                            None => Some(wire),
+                        },
+                        None => crate::dns::servfail(&query),
+                    };
+                    if let Some(wire) = wire {
+                        let _ = stub.send_to(&wire, from);
+                    }
+                }
                 let now = Instant::now();
                 let stale: Vec<u16> = stub_pending
                     .iter()
@@ -703,7 +732,8 @@ impl Client {
                     }
                 }
             }
-            let cap = active.time_until_due();
+            let mut cap = active.time_until_due();
+            if in_flight != 0 { cap = cap.min(Duration::from_millis(20)); }
             let (network, local, dns_event) = wait(sock, fd, dns_fd, delay.min(cap), cancel)?;
             if local {
                 active.forward_tun_packet(&self.device)?;
@@ -729,12 +759,15 @@ impl Client {
                     // Rare big answers: retry once over DNS/TCP inside the
                     // tunnel; the helper thread is a plain network client and
                     // its packets reach X through the tun like any other.
-                    if let Ok(clone) = stub.try_clone() {
+                    if in_flight < 16 {
+                        let tx = answers.clone();
+                        in_flight += 1;
                         std::thread::spawn(move || {
-                            if let Some(answer) = crate::dns::tcp_query(&query) {
-                                let _ = clone.send_to(&answer, from);
-                            }
+                            let answer = crate::dns::tcp_query(&query);
+                            let _ = tx.send((from, query, answer));
                         });
+                    } else if let Some(fail) = crate::dns::servfail(&query) {
+                        let _ = stub.send_to(&fail, from);
                     }
                 } else {
                     let wire = match split.as_deref_mut() {
@@ -764,7 +797,7 @@ impl Client {
                             let tag = tag_next;
                             tag_next = tag_next.wrapping_add(1).max(1);
                             let cmd = crate::dns::encode(crate::dns::DNS_QUERY, tag, &query);
-                            active.send_ctrl(&self.device, &cmd)?;
+                            active.send_ctrl(&cmd)?;
                             stub_pending.insert(tag, (from, query, Instant::now()));
                         }
                         Err(e) if transient(&e) => break,
@@ -973,7 +1006,13 @@ impl Server {
                 _ => None,
             };
             if let Some(frame) = frame {
-                return active.outbound(&self.device, &frame.body);
+                if frame.kind == Kind::Relay {
+                    if frame.body.len() + 27 > active.front_limit {
+                        return active.offer_limit(&self.sock, &self.device);
+                    }
+                    return active.outbound(&frame.body);
+                }
+                return Ok(());
             }
         }
         let Some(Pending {
@@ -1115,7 +1154,7 @@ impl Server {
                     wire
                 };
                 let cmd = crate::dns::encode(crate::dns::DNS_RESPONSE, tag, &wire);
-                active.send_ctrl(&self.device, &cmd)?;
+                active.send_ctrl(&cmd)?;
             }
         }
         Ok(())

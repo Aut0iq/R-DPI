@@ -47,12 +47,13 @@ class Profile(
     }
 
     companion object {
+        const val MAX_LINK = 512
         private val formatV1 = Regex("""rdpi://v1/([0-9.]{7,15})/([1-9][0-9]{0,4})/([0-9.]{7,15})/([A-Za-z0-9_-]{108})""")
         private val formatV2 = Regex("""rdpi://v2/(udp|tcp)/([0-9.]{7,15})/([1-9][0-9]{0,4})/([0-9.]{7,15})/([A-Za-z0-9_-]{108})""")
         private val formatV3 = Regex("""rdpi://v3/tls/([0-9.]{7,15})/([1-9][0-9]{0,4})/([0-9.]{7,15})/([a-z0-9.-]{4,253})/([A-Za-z0-9_-]{108})""")
 
         fun parse(input: String): Profile {
-            require(input.length <= 512)
+            require(input.length <= MAX_LINK)
             val trimmed = input.trim()
             formatV3.matchEntire(trimmed)?.let {
                 val (endpoint, port, client, sni, secret) = it.destructured

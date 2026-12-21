@@ -210,7 +210,34 @@ UNIT
     printf '%s %s\n' "$role" "$peer" > "$base/deployment"
 fi
 
+# Upgrade a matching deployment atomically. No key, firewall or unit
+# regeneration on retry. Only restart the services owned by this profile.
 systemctl daemon-reload
+if [ "$fresh" = no ] && ! cmp -s proto "$base/proto"; then
+    [ -s proto ] && [ -f "$base/proto" ] || exit 44
+    services=""
+    for part in $roles; do
+        services="$services rdpi-$part.service"
+        if [ -f "$units/rdpi-$part-tcp.service" ]; then
+            services="$services rdpi-$part-tcp.service"
+        fi
+    done
+    install -m 0755 proto "$base/proto.new"
+    cp -p "$base/proto" "$base/proto.previous.tmp"
+    mv -f "$base/proto.previous.tmp" "$base/proto.previous"
+    mv -f "$base/proto.new" "$base/proto"
+    healthy=yes
+    systemctl restart $services || healthy=no
+    sleep 2
+    for service in $services; do
+        systemctl is-active --quiet "$service" || healthy=no
+    done
+    if [ "$healthy" = no ]; then
+        mv -f "$base/proto.previous" "$base/proto"
+        systemctl restart $services || true
+        exit 47
+    fi
+fi
 for part in $roles; do
     systemctl enable --now "rdpi-$part.service" || exit 47
     # Deployments made before the TCP transport lack the twin services and

@@ -43,7 +43,7 @@ done
 ip -n c addr add 10.77.0.2/30 dev proto0
 ip -n x addr add 10.77.0.1/30 dev proto0
 ip netns exec x sysctl -qw net.ipv4.ip_forward=1
-ip netns exec x nft -f /mnt/f/Proto/linux/exit.nft
+ip netns exec x nft -f "$(dirname "$0")/../linux/exit.nft"
 
 # fake upstream resolver lives on testpeer: small answer for example.com,
 # oversized answer for big.example to force the truncation path.
@@ -70,6 +70,19 @@ def answer(query, count):
         out += bytes([203, 0, 113, (i % 250) + 1])
     return bytes(out)
 
+def tcp_upstream():
+    listener = socket.socket()
+    listener.bind(("198.51.100.2", 5300))
+    listener.listen()
+    while True:
+        conn, _ = listener.accept()
+        with conn, conn.makefile("rb") as reader:
+            size = int.from_bytes(reader.read(2), "big")
+            response = answer(reader.read(size), 90)
+            conn.sendall(len(response).to_bytes(2, "big") + response)
+
+import threading
+threading.Thread(target=tcp_upstream, daemon=True).start()
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind(("198.51.100.2", 5300))
 print("upstream ready", flush=True)
@@ -78,8 +91,10 @@ while True:
     big = b"big" in data[12:40]
     small = b"small" in data[12:40]
     if big:
-        # pad past CTRL_CAP with many A records
-        sock.sendto(answer(data, 90), addr)
+        # Only TCP can return all 90 records.
+        response = bytearray(answer(data, 0))
+        response[2] |= 2
+        sock.sendto(response, addr)
     elif small:
         sock.sendto(answer(data, 1), addr)
 PY

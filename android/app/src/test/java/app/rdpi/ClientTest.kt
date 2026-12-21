@@ -27,13 +27,24 @@ class ClientTest {
         assertArrayEquals(keys.role('c'), result.key)
     }
 
+    @Test fun acceptsV2AndLongV3Links() {
+        assertEquals(profile.link(), Profile.parse(profile.link()).link())
+        val host = ("a".repeat(60) + ".").repeat(3) + "example.org"
+        val link = Profile(profile.entry, profile.port, profile.address, profile.key, true, host).link()
+        assertTrue(link.length in 257..Profile.MAX_LINK)
+        assertEquals(link, Profile.parse(link).link())
+        assertThrows(IllegalArgumentException::class.java) {
+            Profile.parse(link.padEnd(Profile.MAX_LINK + 1))
+        }
+    }
+
     @Test fun refusesServerKeysAndInvalidRoutes() {
         val link = profile.link()
         val r = Base64.getUrlEncoder().encodeToString(keys.role('r'))
         listOf(
             link.substringBeforeLast('/') + "/$r", link.dropLast(2), link + "?untrusted",
             link.replace("41001", "65536"), link.replace("10.77.0.2", "8.8.8.8"),
-            link.replace("203.0.113.9", "127.0.0.1"), link.replace("v1/", "v2/")
+            link.replace("203.0.113.9", "127.0.0.1"), link.replace("v2/", "v9/")
         ).forEach { invalid -> assertThrows(IllegalArgumentException::class.java) { Profile.parse(invalid) } }
     }
 

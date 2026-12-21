@@ -6,10 +6,10 @@ use std::os::fd::{AsRawFd, RawFd};
 use crate::shape;
 use crate::wire::MAX_WIRE;
 
-// Pending outbound bytes above this cap make the pipe drop new data frames.
-// Handshake-sized control frames are queued regardless; the cap exists so a
-// slow link turns excess into loss instead of unbounded queueing delay.
-pub const CAP: usize = 256 * 1024;
+// Pause the producer at this watermark. Always finish the current, bounded
+// batch: the relay may add padding when it re-encodes each incoming frame.
+const WATERMARK: usize = 64 * 1024;
+const READ_BATCH: usize = 32 * 1024;
 
 #[derive(Clone)]
 pub enum Shape {
@@ -40,17 +40,26 @@ fn interrupted(error: &io::Error) -> bool {
 }
 
 impl Pipe {
-    pub fn new(stream: TcpStream) -> io::Result<Self> {
-        Self::shaped(stream, Shape::Raw)
-    }
-
     pub fn shaped(stream: TcpStream, shape: Shape) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
         // Keepalive, or silently dropped connections (middlebox state expiry)
         // stay zombie-invisible for the whole retransmit timeout.
         let fd = stream.as_raw_fd();
+        // Per-connection opt-in. Never change host-wide TCP defaults.
+        #[cfg(target_os = "linux")]
+        if std::env::var("RDPI_TCP_CC").as_deref() == Ok("bbr") {
+            let rc = unsafe {
+                libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION,
+                    c"bbr".as_ptr().cast(), 4)
+            };
+            if rc != 0 {
+                eprintln!("BBR unavailable, keeping system TCP default: {}", io::Error::last_os_error());
+            }
+        }
         for (opt, val) in [
+            // Let poll signal backpressure before the kernel queues megabytes.
+            (libc::TCP_NOTSENT_LOWAT, 32 * 1024i32),
             (libc::TCP_KEEPIDLE, 30i32),
             (libc::TCP_KEEPINTVL, 10),
             (libc::TCP_KEEPCNT, 3),
@@ -124,13 +133,12 @@ impl Pipe {
         !self.output.is_empty()
     }
 
-    // Returns false when the frame was dropped because the queue is full.
-    pub fn queue(&mut self, frame: &[u8], force: bool) -> bool {
+    pub fn can_queue(&self) -> bool {
+        self.output.len() < WATERMARK
+    }
+
+    pub fn queue(&mut self, frame: &[u8]) {
         let len = frame.len() as u16;
-        let wrapped = if self.shape.is_some() { 5 } else { 0 };
-        if !force && self.output.len() + frame.len() + 2 + wrapped > CAP {
-            return false;
-        }
         if self.shape.is_some() {
             let payload_len = len + 2;
             self.output.extend([0x17, 0x03, 0x03]);
@@ -138,7 +146,6 @@ impl Pipe {
         }
         self.output.extend(len.to_be_bytes());
         self.output.extend(frame.iter().copied());
-        true
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
@@ -155,28 +162,32 @@ impl Pipe {
         Ok(())
     }
 
-    // Reads everything the kernel has and appends complete frames to `out`.
+    // Reads one bounded batch and appends complete frames to `out`.
     // A clean close or any socket error is fatal to the circuit.
     pub fn receive(&mut self, out: &mut Vec<Vec<u8>>) -> io::Result<()> {
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = [0u8; READ_BATCH];
         let mut got = 0usize;
         loop {
-            match self.stream.read(&mut buf) {
+            match self.stream.read(&mut buf[got..]) {
+                Ok(0) if got != 0 => break,
                 Ok(0) => {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "pipe closed"));
                 }
                 Ok(n) => {
-                    got += n;
                     if let Some(tap) = &mut self.tap {
                         if tap.len() < 16384 {
-                            tap.extend(&buf[..n]);
+                            tap.extend(&buf[got..got + n]);
                             tap.truncate(16384);
                         }
                     }
                     if self.shape.is_some() || self.detect.is_some() {
-                        self.raw.extend(&buf[..n]);
+                        self.raw.extend(&buf[got..got + n]);
                     } else {
-                        self.input.extend(&buf[..n]);
+                        self.input.extend(&buf[got..got + n]);
+                    }
+                    got += n;
+                    if got == READ_BATCH {
+                        break;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -191,8 +202,7 @@ impl Pipe {
                 self.skip = shape::CLIENT_HELLO_LEN;
                 self.hello_pending = true;
             } else {
-                let rest: Vec<u8> = self.raw.drain(..).collect();
-                self.input.extend(rest);
+                self.input.append(&mut self.raw);
             }
         }
         if self.shape.is_some() {
@@ -239,14 +249,13 @@ impl Pipe {
             if self.raw.len() < 5 {
                 return Ok(());
             }
-            let header: [u8; 5] = self.raw.iter().take(5).copied().collect::<Vec<u8>>().try_into().map_err(|_| io::Error::other("short header"))?;
+            let header = std::array::from_fn(|i| self.raw[i]);
             let len = shape::valid_record_header(&header)?;
             if self.raw.len() < 5 + len {
                 return Ok(());
             }
             drop(self.raw.drain(..5));
-            let payload: Vec<u8> = self.raw.drain(..len).collect();
-            self.input.extend(payload);
+            self.input.extend(self.raw.drain(..len));
         }
     }
 }
@@ -276,16 +285,41 @@ mod tests {
     }
 
     #[test]
+    fn blocked_writer_preserves_the_last_batch_and_resumes() {
+        let (mut a, mut b) = pair(Shape::Raw, Shape::Raw);
+        let mut frames = Vec::new();
+        while a.can_queue() {
+            frames.push(vec![frames.len() as u8; MAX_WIRE]);
+            a.queue(frames.last().unwrap());
+        }
+        // These frames were already read before crossing the watermark.
+        for _ in 0..160 {
+            frames.push(vec![frames.len() as u8; MAX_WIRE]);
+            a.queue(frames.last().unwrap());
+        }
+        assert!(!a.can_queue());
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            a.flush().unwrap();
+            b.receive(&mut got).unwrap();
+            if got.len() == frames.len() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(a.can_queue());
+        assert_eq!(got, frames);
+    }
+
+    #[test]
     fn shaped_roundtrip() {
         let (mut c, mut s) = pair(
             Shape::Tls { sni: "www.microsoft.com".into(), server: false },
             Shape::Tls { sni: "www.microsoft.com".into(), server: true },
         );
-        c.queue(b"hello-frame", true);
+        c.queue(b"hello-frame");
         let got = pump(&mut c, &mut s);
         assert_eq!(got, vec![b"hello-frame".to_vec()]);
 
-        s.queue(b"reply-frame", true);
+        s.queue(b"reply-frame");
         let got = pump(&mut s, &mut c);
         assert_eq!(got, vec![b"reply-frame".to_vec()]);
     }
@@ -296,10 +330,10 @@ mod tests {
             Shape::Tls { sni: "example.com".into(), server: false },
             Shape::Detect { sni: "example.com".into() },
         );
-        c.queue(b"shaped-frame", true);
+        c.queue(b"shaped-frame");
         let got = pump(&mut c, &mut s);
         assert_eq!(got, vec![b"shaped-frame".to_vec()]);
-        s.queue(b"shaped-reply", true);
+        s.queue(b"shaped-reply");
         let got = pump(&mut s, &mut c);
         assert_eq!(got, vec![b"shaped-reply".to_vec()]);
     }
@@ -307,10 +341,10 @@ mod tests {
     #[test]
     fn detect_accepts_raw_client() {
         let (mut c, mut s) = pair(Shape::Raw, Shape::Detect { sni: "example.com".into() });
-        c.queue(b"raw-frame", true);
+        c.queue(b"raw-frame");
         let got = pump(&mut c, &mut s);
         assert_eq!(got, vec![b"raw-frame".to_vec()]);
-        s.queue(b"raw-reply", true);
+        s.queue(b"raw-reply");
         let got = pump(&mut s, &mut c);
         assert_eq!(got, vec![b"raw-reply".to_vec()]);
     }
@@ -326,7 +360,7 @@ mod tests {
             Shape::Tls { sni: "example.com".into(), server: false },
         )
         .unwrap();
-        c.queue(b"x", true);
+        c.queue(b"x");
         c.flush().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         server.set_nonblocking(false).unwrap();

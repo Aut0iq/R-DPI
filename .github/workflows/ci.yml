@@ -39,7 +39,7 @@ jobs:
           echo "Using NDK at $ANDROID_NDK_HOME"
           sh android/build-native.sh
       - name: Assemble APK
-        run: cd android && sh gradlew assembleRelease --console=plain
+        run: cd android && sh gradlew testDebugUnitTest assembleRelease --console=plain
       - uses: actions/upload-artifact@v4
         with:
           name: apk-unsigned

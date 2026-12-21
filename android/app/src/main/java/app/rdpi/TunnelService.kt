@@ -5,7 +5,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
+import java.util.concurrent.atomic.AtomicReference
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -48,8 +53,48 @@ class TunnelService : VpnService() {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private var worker: Thread? = null
-    private var cancel: ParcelFileDescriptor? = null
+    @Volatile private var worker: Thread? = null
+    private val cancel = AtomicReference<ParcelFileDescriptor?>()
+    private var callback: ConnectivityManager.NetworkCallback? = null
+    private val reconnect = Runnable {
+        // Closing the write end wakes both connect() and the native poll loop.
+        // Leave the TUN in place so traffic cannot escape during a handover.
+        if (!stopped) cancel.getAndSet(null)?.close()
+    }
+
+    private fun watchNetworks() {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val listener = object : ConnectivityManager.NetworkCallback() {
+            private val paths = mutableSetOf<Network>()
+            private var initialized = false
+            private fun changed() {
+                if (callback !== this) return
+                main.removeCallbacks(reconnect)
+                main.postDelayed(reconnect, 600)
+                lastCounters = null
+                smooth.fill(0.0)
+            }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) && paths.add(network)) {
+                    if (initialized) changed()
+                    initialized = true
+                }
+            }
+            override fun onLost(network: Network) {
+                if (paths.remove(network)) changed()
+            }
+        }
+        try {
+            cm.registerNetworkCallback(request, listener, main)
+            callback = listener
+        } catch (_: RuntimeException) {
+            // OEM callback quota exhausted. Native timeouts still reconnect.
+        }
+    }
     @Volatile private var stopped = false
 
     // tun RX/TX are kernel-side counters: RX is what the app injected back
@@ -174,8 +219,9 @@ class TunnelService : VpnService() {
     }
 
     private fun update(status: TunnelState) {
+        val source = Thread.currentThread()
         main.post {
-            if (!stopped && state.value != status) {
+            if (worker === source && !stopped && state.value != status) {
                 state.value = status
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(status))
             }
@@ -190,7 +236,7 @@ class TunnelService : VpnService() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (worker?.isAlive == true) return START_NOT_STICKY
+        if (!stopped && worker?.isAlive == true) return START_NOT_STICKY
         stopped = false
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "VPN", NotificationManager.IMPORTANCE_LOW)
@@ -201,11 +247,10 @@ class TunnelService : VpnService() {
         lastCounters = counters()
         val gen = meterGen
         main.postDelayed({ meter(gen) }, 1500)
-        val pipe = ParcelFileDescriptor.createPipe()
-        cancel = pipe[1]
-        worker = thread(name = "rdpi-vpn") {
+        watchNetworks()
+        worker = thread(name = "rdpi-vpn", start = false) {
             try {
-                pipe[0].use { reader -> tunnel(reader.fd) }
+                tunnel()
             } catch (_: InterruptedException) {
                 // Stopped while waiting to reconnect.
             } catch (_: Exception) {
@@ -214,19 +259,22 @@ class TunnelService : VpnService() {
                 failed()
             }
         }
+        worker!!.start()
         return START_NOT_STICKY
     }
 
     private fun failed() {
+        val source = Thread.currentThread()
         main.post {
-            if (!stopped) {
+            if (worker === source && !stopped) {
                 state.value = TunnelState.ERROR
+                shutdown()
                 stopSelf()
             }
         }
     }
 
-    private fun tunnel(stopFd: Int) {
+    private fun tunnel() {
         val profile = requireNotNull(Vault(this).profile())
         val native = NativeClient { update(TunnelState.UP) }
         // The key embeds the UDP inside address (10.77.0.2 per Provisioner);
@@ -241,14 +289,16 @@ class TunnelService : VpnService() {
         } else profile.address
         // Tunnel IPv6 mirrors the core derivation fd77:9::<v4 hex> so both
         // tunnel ends and the validator agree without extra configuration.
+        val ipv6 = Vault(this).ipv6()
         val client6 = "fd77:9::%x:%x".format(clientIp ushr 16, clientIp and 0xffff)
         val builder = Builder().setSession("R-DPI").setMtu(1280)
             .addAddress(clientAddress, 32)
             .addRoute("0.0.0.0", 0)
-            .addAddress(client6, 64)
-            .addRoute("::", 0)
             .addDnsServer("1.1.1.1").addDnsServer("9.9.9.9")
             .setBlocking(false).setConfigureIntent(openApp())
+        // VpnService blocks an unconfigured family. Do not call allowFamily
+        // or add IPv6 exclusions on the IPv4-only installer profile.
+        if (ipv6) builder.addAddress(client6, 64).addRoute("::", 0)
         for (pkg in Vault(this).excluded()) {
             try {
                 builder.addDisallowedApplication(pkg)
@@ -267,20 +317,34 @@ class TunnelService : VpnService() {
             }
             val started = System.nanoTime()
             var count = 0
-            for (prefix in split.cidrs) { builder.excludeRoute(prefix); count++ }
+            for (prefix in split.cidrs) {
+                if (!ipv6 && prefix.address is java.net.Inet6Address) continue
+                builder.excludeRoute(prefix)
+                count++
+            }
             for (cc in split.countries) {
                 for (prefix in Split.zone(this, cc, false)) { builder.excludeRoute(prefix); count++ }
-                for (prefix in Split.zone(this, cc, true)) { builder.excludeRoute(prefix); count++ }
+                if (ipv6) for (prefix in Split.zone(this, cc, true)) { builder.excludeRoute(prefix); count++ }
             }
             android.util.Log.i("rdpi", "split: $count excluded routes prepared in " +
                 ((System.nanoTime() - started) / 1_000_000) + "ms")
         }
+        val current = Thread.currentThread()
+        if (stopped || current !== worker) return
         val tun = builder.establish()
         requireNotNull(tun).use { device ->
-            while (!stopped) {
+            while (!stopped && current === worker) {
+                val (reader, writer) = ParcelFileDescriptor.createPipe()
+                if (!cancel.compareAndSet(null, writer) || stopped || current !== worker) {
+                    cancel.compareAndSet(writer, null)
+                    writer.close()
+                    reader.close()
+                    return
+                }
+                val stopFd = reader.fd
                 val result = try {
                     if (tcpMode) {
-                        dialTcp(profile).use { transport ->
+                        dialTcp(profile, reader).use { transport ->
                             native.run(device.fd, transport.fd, stopFd, clientIp, profile.key, 1, profile.mask ?: "")
                         }
                     } else {
@@ -293,17 +357,23 @@ class TunnelService : VpnService() {
                         }
                     }
                 } catch (_: IOException) { 3 }
-                if (stopped || result == 0) return
-                check(result > 0)
+                catch (_: ErrnoException) { 3 }
+                finally {
+                    cancel.compareAndSet(writer, null)
+                    writer.close()
+                    reader.close()
+                }
+                if (stopped || current !== worker) return
+                check(result >= 0)
                 update(TunnelState.RETRY)
-                Thread.sleep(1800)
+                if (result != 0) Thread.sleep(1800)
             }
         }
     }
 
     // A connected TCP socket the VPN itself cannot capture. Nonblocking connect
     // with a bounded wait keeps the stop button responsive on dead routes.
-    private fun dialTcp(profile: Profile): ParcelFileDescriptor {
+    private fun dialTcp(profile: Profile, stop: ParcelFileDescriptor): ParcelFileDescriptor {
         val fd = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0)
         val dup = try {
             ParcelFileDescriptor.dup(fd)
@@ -323,8 +393,11 @@ class TunnelService : VpnService() {
             val polls = arrayOf(StructPollfd().apply {
                 this.fd = fd
                 events = OsConstants.POLLOUT.toShort()
+            }, StructPollfd().apply {
+                this.fd = stop.fileDescriptor
+                events = OsConstants.POLLIN.toShort()
             })
-            if (Os.poll(polls, 8000) <= 0) throw IOException("Connection timed out")
+            if (Os.poll(polls, 8000) <= 0 || polls[1].revents.toInt() != 0) throw IOException("Connection timed out")
             try {
                 Os.getpeername(fd)
             } catch (e: ErrnoException) {
@@ -341,16 +414,19 @@ class TunnelService : VpnService() {
 
     private fun shutdown() {
         stopped = true
-        cancel?.close()
-        cancel = null
+        main.removeCallbacks(reconnect)
+        callback?.let { listener ->
+            runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(listener) }
+        }
+        callback = null
+        cancel.getAndSet(null)?.close()
         worker?.interrupt()
         if (state.value != TunnelState.ERROR) state.value = TunnelState.OFF
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     override fun onRevoke() {
-        shutdown()
-        stopSelf()
+        main.post { shutdown(); stopSelf() }
     }
 
     override fun onDestroy() {

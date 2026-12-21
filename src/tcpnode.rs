@@ -53,9 +53,9 @@ fn wait(fds: &mut [libc::pollfd], delay: Duration) -> io::Result<()> {
     Ok(())
 }
 
-fn seal(pipe: &mut Pipe, channel: &mut Channel, body: &[u8], force: bool) {
+fn seal(pipe: &mut Pipe, channel: &mut Channel, body: &[u8]) {
     if let Some(frame) = channel.seal(Kind::Relay, body) {
-        pipe.queue(&frame, force);
+        pipe.queue(&frame);
     }
 }
 
@@ -98,15 +98,18 @@ impl End {
         };
         let ok = self
             .flow
-            .receive(&outer.body, Instant::now(), |p| tun.deliver(p, !client))?;
+            .receive(&outer.body, Instant::now(), |p| {
+                crate::tun::clamp_mss(p, tun.mtu);
+                tun.deliver(p, !client)
+            })?;
         if ok {
             self.last_in = Instant::now();
         }
         Ok(ok)
     }
 
-    fn send_inner(&mut self, pipe: &mut Pipe, inner: &[u8], force: bool) {
-        seal(pipe, &mut self.front, inner, force);
+    fn send_inner(&mut self, pipe: &mut Pipe, inner: &[u8]) {
+        seal(pipe, &mut self.front, inner);
     }
 }
 
@@ -175,7 +178,7 @@ fn dial_tcp(pipe: &mut Pipe, keys: &Keys, cancel: Option<RawFd>) -> io::Result<O
         .front
         .initiate(&e1)
         .ok_or_else(|| io::Error::other("A init failed"))?;
-    pipe.queue(&a1, true);
+    pipe.queue(&a1);
     pipe.flush()?;
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
@@ -238,14 +241,14 @@ impl StreamClient {
             }
             let now = Instant::now();
             if let Some(msg) = end.flow.tick(now) {
-                end.send_inner(&mut pipe, &msg, true);
+                end.send_inner(&mut pipe, &msg);
             }
             if end.flow.ready {
                 if let Some(f) = notify.take() {
                     f();
                 }
             }
-            let can_read = end.flow.can_read(now);
+            let can_read = pipe.can_queue() && end.flow.can_read(now);
             let mut fds = [
                 pollfd(pipe.fd(), pipe.writable()),
                 pollfd(if can_read { tun.fd() } else { -1 }, false),
@@ -270,7 +273,7 @@ impl StreamClient {
                     let now = Instant::now();
                     if end.flow.can_read(now) {
                         if let Some(inner) = end.flow.ip(ip, now) {
-                            end.send_inner(&mut pipe, &inner, false);
+                            end.send_inner(&mut pipe, &inner);
                         }
                     }
                 }
@@ -382,6 +385,9 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys, cfg: TcpCfg) -> io:
         // exclusively on brand-new connections, so a pre-dialed hot pipe
         // can never serve a client. Idle pre-dialing only feeds the
         // FRESH_TTL cover splice and self-sustains a 5s churn cycle.
+        if matches!(stage, Stage::Idle) {
+            up.pipe = None;
+        }
         if matches!(stage, Stage::WaitUpstream { .. }) {
             up.ensure();
         }
@@ -420,7 +426,7 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys, cfg: TcpCfg) -> io:
             } = taken
             {
                 if let Some(pipe) = &mut up.pipe {
-                    pipe.queue(&b1, true);
+                    pipe.queue(&b1);
                     let _ = pipe.flush();
                 }
                 eprintln!("R: handshake started");
@@ -452,7 +458,26 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys, cfg: TcpCfg) -> io:
             pollfd(conn_fd, conn_write),
             pollfd(fresh_fd, fresh_write),
         ];
+        // Keep polling both writers, but pause each reader independently
+        // while its destination is full. TCP then slows the sender.
+        if let Stage::Active(link) = &stage {
+            if !link.conn.can_queue() {
+                fds[1].events &= !libc::POLLIN;
+            }
+            if up.pipe.as_ref().is_some_and(|p| !p.can_queue()) {
+                fds[2].events &= !libc::POLLIN;
+            }
+        }
         wait(&mut fds, TICK)?;
+        for fd in &fds[1..=2] {
+            if fd.events & libc::POLLIN == 0
+                && fd.revents & (libc::POLLERR | libc::POLLHUP) != 0
+            {
+                stage = Stage::Idle;
+                up.pipe = None;
+                break;
+            }
+        }
         // 1. Accept client connections; one pending connection at a time.
         if fds[0].revents & libc::POLLIN != 0 {
             match listener.accept() {
@@ -548,7 +573,7 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys, cfg: TcpCfg) -> io:
                         match keys.back.finish(&mut back_ex, &frame) {
                             Some((back, e2)) => match keys.front.answer(*front_ex, &e2) {
                                 Some((front, a2)) => {
-                                    conn.queue(&a2, true);
+                                    conn.queue(&a2);
                                     let _ = conn.flush();
                                     eprintln!("session established (tcp)");
                                     Stage::Active(Link {
@@ -571,7 +596,7 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys, cfg: TcpCfg) -> io:
                     }
                     Stage::Active(mut link) => {
                         if let Some(inner) = link.back.open(&frame) {
-                            seal(&mut link.conn, &mut link.front, &inner.body, false);
+                            seal(&mut link.conn, &mut link.front, &inner.body);
                             link.last_in = Instant::now();
                         }
                         Stage::Active(link)
@@ -612,7 +637,7 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys, cfg: TcpCfg) -> io:
                 if let Stage::Active(link) = &mut stage {
                     if let Some(outer) = link.front.open(&frame) {
                         if let Some(pipe) = &mut up.pipe {
-                            seal(pipe, &mut link.back, &outer.body, false);
+                            seal(pipe, &mut link.back, &outer.body);
                             link.last_in = Instant::now();
                         }
                     }
@@ -664,7 +689,7 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys, cfg: TcpCfg) -> io::Result<(
             None => (-1, false),
         };
         let tun_fd = match &stage {
-            XStage::Active(link) if link.end.flow.can_read(Instant::now()) => tun.fd(),
+            XStage::Active(link) if link.conn.can_queue() && link.end.flow.can_read(Instant::now()) => tun.fd(),
             _ => -1,
         };
         let delay = match &stage {
@@ -709,7 +734,7 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys, cfg: TcpCfg) -> io::Result<(
                 match handshake_x(&frames, &keys, &mut seen) {
                     Some((conn_front, end, reply)) => {
                         if let Some((mut pipe, _)) = fresh.take() {
-                            pipe.queue(&reply, true);
+                            pipe.queue(&reply);
                             let _ = pipe.flush();
                             eprintln!("session established (tcp)");
                             stage = XStage::Active(XLink {
@@ -755,14 +780,14 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys, cfg: TcpCfg) -> io::Result<(
                     let now = Instant::now();
                     if link.end.flow.can_read(now) {
                         if let Some(inner) = link.end.flow.ip(ip, now) {
-                            link.end.send_inner(&mut link.conn, &inner, false);
+                            link.end.send_inner(&mut link.conn, &inner);
                         }
                     }
                 }
             }
             let now = Instant::now();
             if let Some(msg) = link.end.flow.tick(now) {
-                link.end.send_inner(&mut link.conn, &msg, true);
+                link.end.send_inner(&mut link.conn, &msg);
             }
         }
     }

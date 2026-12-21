@@ -23,6 +23,7 @@ pub static TUN_FD_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 pub struct Tun {
     file: File,
+    pub(crate) mtu: usize,
     client: Ipv4Addr,
     client6: Ipv6Addr,
 }
@@ -41,6 +42,7 @@ impl Tun {
         }
         Ok(Self {
             file,
+            mtu: 1280, // Android VpnService
             client,
             client6: tunnel_v6(client),
         })
@@ -84,7 +86,9 @@ impl Tun {
         if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF as _, &mut req) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Self::attached(file, client)
+        let mut tun = Self::attached(file, client)?;
+        tun.mtu = mtu.trim().parse().map_err(io::Error::other)?;
+        Ok(tun)
     }
 
     pub fn fd(&self) -> RawFd {
@@ -118,6 +122,51 @@ impl Tun {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
             Err(e) => Err(e),
         }
+    }
+}
+
+// Update the advertised receive MSS on SYN and SYN-ACK before either
+// endpoint commits to a segment size. Preserve the existing checksum delta,
+// including when a NOP places the MSS option at an odd byte offset.
+pub(crate) fn clamp_mss(ip: &mut [u8], mtu: usize) {
+    let (mut next, mut off) = match ip.first().map(|b| b >> 4) {
+        Some(4) if ip.len() >= 20 && ip[0] == 0x45 => (ip[9], 20),
+        Some(6) if ip.len() >= 40 => (ip[6], 40),
+        _ => return,
+    };
+    while matches!(next, 0 | 43 | 60) && ip[0] >> 4 == 6 {
+        if off + 2 > ip.len() { return; }
+        next = ip[off];
+        off += 8 * (1 + ip[off + 1] as usize);
+    }
+    if next != 6 || off + 20 > ip.len() || ip[off + 13] & 2 == 0 { return; }
+    let tcp = &mut ip[off..];
+    let end = usize::from(tcp[12] >> 4) * 4;
+    if end > tcp.len() || mtu <= off + 20 { return; }
+    let max = (mtu - off - 20) as u16;
+    let mut i = 20;
+    while i < end {
+        match tcp[i] {
+            0 => return,
+            1 => { i += 1; continue; }
+            _ => {}
+        }
+        if i + 2 > end { return; }
+        let len = tcp[i + 1] as usize;
+        if len < 2 || i + len > end { return; }
+        if tcp[i] == 2 && len == 4 {
+            let old = u16::from_be_bytes([tcp[i + 2], tcp[i + 3]]);
+            if old > max {
+                let align = |v: u16| if i % 2 == 0 { v } else { v.swap_bytes() };
+                let check = u16::from_be_bytes([tcp[16], tcp[17]]);
+                let mut sum = u32::from(!check) + u32::from(!align(old)) + u32::from(align(max));
+                while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16); }
+                tcp[16..18].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+                tcp[i + 2..i + 4].copy_from_slice(&max.to_be_bytes());
+            }
+            return;
+        }
+        i += len;
     }
 }
 
@@ -288,6 +337,30 @@ fn allowed(packet: &[u8], client: Ipv4Addr, client6: Ipv6Addr, from_client: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamps_both_syn_directions_and_preserves_checksum() {
+        for (off, proto, flags, pos) in [(20, 9, 2, 20), (40, 6, 18, 21)] {
+            let mut ip = vec![0u8; off + 28];
+            ip[0] = if off == 20 { 0x45 } else { 0x60 };
+            ip[proto] = 6;
+            ip[off + 12] = 7 << 4;
+            ip[off + 13] = flags;
+            ip[off + 20] = 1;
+            ip[off + pos..off + pos + 4].copy_from_slice(&[2, 4, 5, 180]);
+            let sum = super::checksum(&ip[off..]);
+            super::clamp_mss(&mut ip, 1236);
+            assert_eq!(super::checksum(&ip[off..]), sum);
+            assert_eq!(&ip[off + pos + 2..off + pos + 4], &((1236 - off - 20) as u16).to_be_bytes());
+            let clamped = ip.clone();
+            super::clamp_mss(&mut ip, 1358);
+            assert_eq!(ip, clamped);
+            ip[off + 13] = 16;
+            let ack = ip.clone();
+            super::clamp_mss(&mut ip, 900);
+            assert_eq!(ip, ack);
+        }
+    }
 
     #[test]
     fn fragmentation_needed_is_valid_and_passes_ingress_validation() {

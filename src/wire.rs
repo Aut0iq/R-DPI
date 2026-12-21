@@ -248,21 +248,31 @@ impl Channel {
     }
 
     pub fn seal(&mut self, kind: Kind, body: &[u8]) -> Option<Vec<u8>> {
+        self.seal_with_limit(kind, body, MAX_WIRE)
+    }
+
+    pub(crate) fn seal_with_limit(&mut self, kind: Kind, body: &[u8], limit: usize) -> Option<Vec<u8>> {
         self.kind(kind as u8, body.len())?;
         if self.next >= PN_LIMIT {
             return None;
         }
         let pn = self.next;
         self.next += 1;
-        let mut tail = body.to_vec();
-        if !self.end {
-            let room = self.pad_max.min(MAX_WIRE - OVERHEAD - body.len());
+        let mut padded;
+        let mut tail = body;
+        if !self.end && self.pad_max != 0 {
+            let room = self.pad_max.min(limit.min(MAX_WIRE).saturating_sub(OVERHEAD + body.len()));
             let r = mac(&self.tx.pad, &[&self.tx.prefix, &pn.to_be_bytes()]);
             let n = u32::from_be_bytes(r[..4].try_into().unwrap()) as usize % (room + 1);
-            tail.extend_from_slice(&random::<MAX_PAD>()[..n]);
+            if n > 0 {
+                padded = Vec::with_capacity(body.len() + n);
+                padded.extend_from_slice(body);
+                padded.extend_from_slice(&random::<MAX_PAD>()[..n]);
+                tail = &padded;
+            }
         }
         let count = (body.len() as u16).to_be_bytes();
-        let mut msg = pack(&self.tx.layout, b"in", [&[kind as u8], &count, &tail]);
+        let mut msg = pack(&self.tx.layout, b"in", [&[kind as u8], &count, tail]);
         let (nonce, ad) = self.tx.inputs(pn, msg.len() + 24);
         let tag = self
             .tx

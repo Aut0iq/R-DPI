@@ -75,6 +75,11 @@ class Vault(context: Context) {
     }
 
     // Split rules are routing policy, not credentials: stored plain like the app list.
+    fun ipv6(): Boolean = prefs.getBoolean("ipv6", false)
+    fun saveIpv6(enabled: Boolean) {
+        prefs.edit().putBoolean("ipv6", enabled).apply()
+    }
+
     fun split(): String = prefs.getString("split", "") ?: ""
     fun saveSplit(rules: String) {
         check(prefs.edit().putString("split", rules).commit())

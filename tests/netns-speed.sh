@@ -33,18 +33,18 @@ pair x eth0 198.51.100.1 testpeer peer0 198.51.100.2
 if [ "${NETEM-}" = hoster ]; then
     for leg in r:r1 x:x0; do
         ns=${leg%%:*}; dev=${leg##*:}
-        ip netns exec "$ns" sh -c "
+        ip netns exec "$ns" sh -ec "
             tc qdisc add dev $dev root handle 1: prio bands 3 priomap 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
             tc qdisc add dev $dev parent 1:1 handle 11: netem delay 85ms 5ms rate 800kbit
             tc qdisc add dev $dev parent 1:2 handle 12: netem delay 85ms 5ms
             tc qdisc add dev $dev parent 1:3 handle 13: netem delay 85ms 5ms
             tc filter add dev $dev parent 1:0 protocol ip u32 match ip protocol 17 0xff flowid 1:1
             tc filter add dev $dev parent 1:0 protocol ip u32 match ip protocol 6 0xff flowid 1:2
-        " 2>/dev/null || true
+        "
     done
 elif [ "${NETEM-}" ]; then
-    ip netns exec r tc qdisc add dev r1 root netem $NETEM 2>/dev/null || true
-    ip netns exec x tc qdisc add dev x0 root netem $NETEM 2>/dev/null || true
+    ip netns exec r tc qdisc add dev r1 root netem $NETEM
+    ip netns exec x tc qdisc add dev x0 root netem $NETEM
 fi
 
 for ns in c x; do
@@ -55,7 +55,7 @@ ip -n c addr add 10.77.0.2/30 dev proto0
 ip -n x addr add 10.77.0.1/30 dev proto0
 ip -n c route add 198.51.100.2/32 dev proto0 src 10.77.0.2
 ip netns exec x sysctl -qw net.ipv4.ip_forward=1
-ip netns exec x nft -f /mnt/f/Proto/linux/exit.nft
+ip netns exec x nft -f "$(dirname "$0")/../linux/exit.nft"
 
 mode=${MODE-}
 ip netns exec x "$bin" x /run/keys/x.key 10.2.0.2:41002 proto0 10.77.0.2 $mode &
@@ -75,6 +75,7 @@ with conn:
     total = 0
     while block := conn.recv(65536):
         total += len(block)
+    conn.sendall(total.to_bytes(8, "big"))
     print("server received", total, flush=True)
 PY
 target=$!
@@ -91,6 +92,10 @@ with socket.create_connection(("198.51.100.2", 9001), timeout=10) as conn:
     while sent < total:
         conn.sendall(chunk)
         sent += len(chunk)
+    conn.shutdown(socket.SHUT_WR)
+    # The kernel can still hold several MiB at 800 kbit/s.
+    conn.settimeout(120)
+    assert int.from_bytes(conn.makefile("rb").read(8), "big") == total
 elapsed = time.monotonic() - start
 print(f"TCP throughput: {total / elapsed / 1048576:.1f} MiB/s in {elapsed:.1f}s")
 PY

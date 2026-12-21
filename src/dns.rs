@@ -115,7 +115,7 @@ pub fn tcp_server(bind: std::net::SocketAddr, upstream: std::net::SocketAddr) ->
                 if stream.read_exact(&mut query).is_err() {
                     return;
                 }
-                let response = forward_udp(upstream, &query).or_else(|| servfail(&query));
+                let response = exchange_tcp(upstream, &query).or_else(|| servfail(&query));
                 let Some(response) = response else { return };
                 let size = (response.len() as u16).to_be_bytes();
                 if stream.write_all(&size).and_then(|_| stream.write_all(&response)).is_err() {
@@ -127,27 +127,17 @@ pub fn tcp_server(bind: std::net::SocketAddr, upstream: std::net::SocketAddr) ->
     Ok(())
 }
 
-// One synchronous UDP exchange with the upstream resolver.
-pub fn forward_udp(upstream: std::net::SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
-    let bind = if upstream.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-    let sock = std::net::UdpSocket::bind(bind).ok()?;
-    sock.set_read_timeout(Some(std::time::Duration::from_secs(4))).ok()?;
-    sock.connect(upstream).ok()?;
-    sock.send(query).ok()?;
-    let mut buf = [0u8; 8192];
-    let n = sock.recv(&mut buf).ok()?;
-    let wire = &buf[..n];
-    // Answer must echo the query id, anything else is noise or worse.
-    (id_of(wire) == id_of(query)).then(|| wire.to_vec())
+// Use TCP on both hops: the upstream UDP response may itself have TC set.
+pub fn tcp_query(query: &[u8]) -> Option<Vec<u8>> {
+    exchange_tcp(std::net::SocketAddr::from((X_INSIDE, 53)), query)
 }
 
-// One blocking DNS/TCP exchange with the resolver inside the tunnel. Runs on
-// its own thread: the query crosses the cascade as ordinary IP traffic.
-pub fn tcp_query(query: &[u8]) -> Option<Vec<u8>> {
+fn exchange_tcp(server: std::net::SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
     use std::io::{Read, Write};
-    let server = std::net::SocketAddr::from((X_INSIDE, 53));
+    let id = id_of(query)?;
     let mut stream = std::net::TcpStream::connect_timeout(&server, std::time::Duration::from_secs(4)).ok()?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(4))).ok()?;
     stream.write_all(&(query.len() as u16).to_be_bytes()).ok()?;
     stream.write_all(query).ok()?;
     let mut lenbuf = [0u8; 2];
@@ -158,7 +148,8 @@ pub fn tcp_query(query: &[u8]) -> Option<Vec<u8>> {
     }
     let mut response = vec![0u8; len];
     stream.read_exact(&mut response).ok()?;
-    Some(response)
+    (response.len() >= 12 && response[2] & 0x80 != 0
+        && id_of(&response) == Some(id) && !is_truncated(&response)).then_some(response)
 }
 
 // --- Alias pool for split tunneling (spec section 9, shared-CDN problem) ---
@@ -187,6 +178,7 @@ pub struct AliasPool {
     // still needs; the spec forbids early reuse, so the pool shrinks under
     // churn instead of recycling hot entries
     free: Vec<u32>,
+    expiry: std::collections::BinaryHeap<std::cmp::Reverse<(Instant, u32)>>,
     next: u32,
 }
 
@@ -199,12 +191,12 @@ impl AliasPool {
             size,
             bindings: HashMap::new(),
             free: Vec::new(),
+            expiry: Default::default(),
             next: 1, // .0 looks like a network address to some kernel paths
         }
     }
 
     pub fn alloc(&mut self, name: &str, real: Ipv4Addr, ttl: Duration, now: Instant) -> Option<Ipv4Addr> {
-        let _ = self.sweep(now);
         let index = if let Some(reused) = self.free.pop() {
             reused
         } else {
@@ -216,6 +208,7 @@ impl AliasPool {
             index
         };
         let alias = self.base + index;
+        self.expiry.push(std::cmp::Reverse((now + ttl, alias)));
         self.bindings.insert(
             alias,
             Binding {
@@ -234,17 +227,15 @@ impl AliasPool {
     // Expire dead bindings, returning their alias addresses so the daemon
     // can drop the matching nftables map elements.
     pub fn sweep(&mut self, now: Instant) -> Vec<Ipv4Addr> {
-        let dead: Vec<u32> = self
-            .bindings
-            .iter()
-            .filter(|(_, b)| b.expires <= now)
-            .map(|(a, _)| *a)
-            .collect();
-        for alias in &dead {
-            self.bindings.remove(alias);
+        let mut dead = Vec::new();
+        while let Some(&std::cmp::Reverse((expires, alias))) = self.expiry.peek() {
+            if expires > now { break; }
+            self.expiry.pop();
+            self.bindings.remove(&alias);
             self.free.push(alias - self.base);
+            dead.push(Ipv4Addr::from(alias));
         }
-        dead.into_iter().map(Ipv4Addr::from).collect()
+        dead
     }
 
     // Every live binding, for the nftables snapshot compiler.
@@ -436,7 +427,6 @@ mod tests {
 
     #[test]
     fn pool_exhaustion_reports_none() {
-        use super::*;
         let now = std::time::Instant::now();
         let mut pool = pool(); // size 4, indices 1..=3 usable
         let mut wire = vec![

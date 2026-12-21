@@ -281,16 +281,16 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
     if (importing) {
         OutlinedTextField(
             value = input, onValueChange = {
-                input = it.take(256)
+                input = it.take(Profile.MAX_LINK)
                 markSensitive(input.isNotEmpty())
                 model.message = ""
             }, modifier = Modifier.fillMaxWidth(), singleLine = true, shape = RoundedCornerShape(16.dp),
-            label = { Text("Ключ подключения") }, placeholder = { Text("rdpi://v1/…") },
+            label = { Text("Ключ подключения") }, placeholder = { Text("rdpi://…") },
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             isError = input.isNotBlank() && candidate == null,
             supportingText = if (input.isNotBlank() && candidate == null) {
-                { Text("Нужен полный ключ rdpi://v1/…") }
+                { Text("Нужен полный ключ rdpi://…") }
             } else null
         )
         OutlinedButton(onClick = {
@@ -355,6 +355,19 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
         excluded = chosen
         showApps = false
     }) { showApps = false }
+    var ipv6 by remember { mutableStateOf(Vault(context).ipv6()) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("IPv6 через VPN")
+            Text(if (ipv6) "Требуется поддержка IPv6 на выходном сервере."
+                else "IPv6 заблокирован для приложений в VPN.",
+                color = Muted, style = MaterialTheme.typography.bodyMedium)
+        }
+        Switch(checked = ipv6, enabled = !status.active, onCheckedChange = {
+            Vault(context).saveIpv6(it)
+            ipv6 = it
+        })
+    }
     var showSplit by remember { mutableStateOf(false) }
     var split by remember { mutableStateOf(Vault(context).split()) }
     TextButton({ showSplit = true }) {
