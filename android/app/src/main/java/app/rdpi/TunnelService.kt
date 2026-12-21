@@ -65,7 +65,7 @@ class TunnelService : VpnService() {
     )
     private var lastCounters: Counters? = null
     private val smooth = DoubleArray(4)
-    private var meterStarted = false
+    private var meterGen = 0
 
     private fun counters(): Counters {
         var rx = 0L; var tx = 0L
@@ -115,8 +115,11 @@ class TunnelService : VpnService() {
             " · напр. ↓" + f(smooth[2]) + " ↑" + f(smooth[3]) + " " + unit
     }
 
-    private fun meter() {
-        if (stopped) return
+    // Generation tag: a stop/start cycle on the same service instance must
+    // retire the old meter chain exactly once — without it a quick off/on
+    // either killed metering for good or ran two chains at once.
+    private fun meter(gen: Int) {
+        if (stopped || gen != meterGen) return
         val now = counters()
         val prev = lastCounters
         lastCounters = now
@@ -125,7 +128,7 @@ class TunnelService : VpnService() {
             getSystemService(NotificationManager::class.java)
                 .notify(NOTIFICATION, notification(TunnelState.UP, text))
         }
-        main.postDelayed({ meter() }, 1500)
+        main.postDelayed({ meter(gen) }, 1500)
     }
 
     private fun openApp() = PendingIntent.getActivity(
@@ -170,11 +173,10 @@ class TunnelService : VpnService() {
         )
         state.value = TunnelState.DIALING
         startForeground(NOTIFICATION, notification(TunnelState.DIALING))
-        if (!meterStarted) {
-            meterStarted = true
-            lastCounters = counters()
-            main.postDelayed({ meter() }, 1500)
-        }
+        meterGen++
+        lastCounters = counters()
+        val gen = meterGen
+        main.postDelayed({ meter(gen) }, 1500)
         val pipe = ParcelFileDescriptor.createPipe()
         cancel = pipe[1]
         worker = thread(name = "rdpi-vpn") {
