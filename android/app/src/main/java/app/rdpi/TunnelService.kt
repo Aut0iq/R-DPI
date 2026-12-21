@@ -78,7 +78,7 @@ class TunnelService : VpnService() {
     private fun counters(): Counters {
         var rx = 0L; var tx = 0L
         var prx = 0L; var ptx = 0L
-        if (Build.VERSION.SDK_INT >= 31) {
+        if (Build.VERSION.SDK_INT >= 31) try {
             val cm = getSystemService(android.net.ConnectivityManager::class.java)
             for (net in cm.allNetworks) {
                 val caps = cm.getNetworkCapabilities(net) ?: continue
@@ -94,6 +94,8 @@ class TunnelService : VpnService() {
                     prx += irx; ptx += itx
                 }
             }
+        } catch (_: Exception) {
+            // Metering is a nicety; it must never take the tunnel down.
         }
         val uid = android.os.Process.myUid()
         val ownRx = android.net.TrafficStats.getUidRxBytes(uid)
