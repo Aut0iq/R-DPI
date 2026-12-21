@@ -23,8 +23,8 @@ android {
         applicationId = "app.rdpi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.4.5"
+        versionCode = 16
+        versionName = "0.4.6"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
