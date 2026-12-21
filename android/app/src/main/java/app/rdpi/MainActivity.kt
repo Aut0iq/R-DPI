@@ -360,7 +360,7 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
         Column(Modifier.weight(1f)) {
             Text("IPv6 через VPN")
             Text(if (ipv6) "Требуется поддержка IPv6 на выходном сервере."
-                else "IPv6 заблокирован для приложений в VPN.",
+                else "IPv6 заблокирован в туннеле. Исключения действуют.",
                 color = Muted, style = MaterialTheme.typography.bodyMedium)
         }
         Switch(checked = ipv6, enabled = !status.active, onCheckedChange = {
@@ -403,7 +403,7 @@ private fun SplitRules(current: String, active: Boolean, save: (String) -> Unit,
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "По одному правилу на строку: «direct geoip:ru» или «direct 203.0.113.0/24». " +
-                        "Перечисленные адреса работают напрямую, всё остальное — через VPN." +
+                        "Перечисленные адреса работают напрямую. DNS-серверы VPN остаются в туннеле." +
                         if (active) " Применится после переподключения." else "",
                     color = Muted, style = MaterialTheme.typography.bodyMedium
                 )

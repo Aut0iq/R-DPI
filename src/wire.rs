@@ -8,7 +8,14 @@ pub const MTU: usize = 1358;
 pub const MAX_WIRE: usize = 1452;
 pub const PAD: usize = 32;
 pub const MAX_PAD: usize = 64;
-const OVERHEAD: usize = 27;
+pub(crate) const OVERHEAD: usize = 27;
+
+// Section 10: reserve the whole selected profile when configuring TUN.
+// At runtime a reduced PMTU can still squeeze padding before dropping data.
+pub fn udp_mtu(pad: usize, reliable: bool) -> usize {
+    let extra = if reliable { 8 } else { 0 };
+    MTU.min(MAX_WIRE.saturating_sub(2 * OVERHEAD + extra + pad.min(MAX_PAD)))
+}
 const WINDOW: usize = 32768;
 const PN_LIMIT: u64 = 1 << 32;
 pub type Secret = Zeroizing<[u8; 32]>;
@@ -253,7 +260,7 @@ impl Channel {
 
     pub(crate) fn seal_with_limit(&mut self, kind: Kind, body: &[u8], limit: usize) -> Option<Vec<u8>> {
         self.kind(kind as u8, body.len())?;
-        if self.next >= PN_LIMIT {
+        if self.next >= PN_LIMIT || OVERHEAD + body.len() > limit {
             return None;
         }
         let pn = self.next;
@@ -329,6 +336,17 @@ pub fn test_endpoints() -> (Channel, Channel) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_mtu_reserves_padding_and_reliable_id() {
+        assert_eq!(super::udp_mtu(32, true), 1358);
+        assert_eq!(super::udp_mtu(64, false), 1334);
+        assert_eq!(super::udp_mtu(64, true), 1326);
+        let (mut sender, _) = super::test_endpoints();
+        let pn = sender.next_pn();
+        assert!(sender.seal_with_limit(super::Kind::Ip, &[0; 20], 46).is_none());
+        assert_eq!(sender.next_pn(), pn);
+    }
 
     #[test]
     fn end_frame_matches_independent_chachapoly_vector() {

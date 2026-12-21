@@ -54,6 +54,7 @@ cat > /run/policy.txt <<'EOF'
 default deny
 tunnel tunnel.example
 direct direct.example
+block blocked.example
 EOF
 
 # fake upstream: direct.example -> 10.1.0.1 (on the client physical net),
@@ -96,12 +97,27 @@ print("upstream ready", flush=True)
 while True:
     data, addr = sock.recvfrom(4096)
     q = data[12:60]
-    if b"direct" in q:
+    if b"direct" in q or b"blocked" in q:
         sock.sendto(answer(data, [10, 1, 0, 1]), addr)
     elif b"tunnel" in q:
         truncated = bytearray(data)
         truncated[2] |= 0x82
         sock.sendto(truncated, addr)
+PY
+
+# A reachable DNS fixture on the physical segment. Port 5300 proves
+# reachability independently of the policy's mandatory port 53 block.
+ip netns exec r python3 -u - <<'PY' &
+import select, socket
+sockets = []
+for port in (53, 5300):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("10.1.0.1", port))
+    sockets.append(s)
+while True:
+    for s in select.select(sockets, [], [])[0]:
+        data, peer = s.recvfrom(1024)
+        s.sendto(data, peer)
 PY
 
 # target services: one on R (direct-visible), one on testpeer (tunnel-only)
@@ -205,18 +221,42 @@ seen = probe(ta)
 assert seen == "source=198.51.100.1", ("tunnel flow source", seen)
 print("TUNNEL path verified:", seen)
 
-# DNS bypass: a direct query to the upstream resolver must be rejected
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.settimeout(0.6)
-leaked = False
+# Same real address as direct.example, different action.
+ba = alias_of("blocked.example", 0x3300)
+assert ba != da
 try:
-    sock.sendto(query("tunnel.example", 0x3300), ("198.51.100.2", 5300))
-    sock.recvfrom(512)
-    leaked = True
-except (TimeoutError, OSError):
+    socket.create_connection((ba, 9001), timeout=1).close()
+except OSError:
     pass
-assert not leaked, "DNS bypass not blocked!"
-print("DNS bypass blocked verified")
+else:
+    raise AssertionError("blocked alias reached service")
+print("same IP, independent DIRECT and BLOCK decisions verified")
+
+import pathlib, subprocess, time
+pathlib.Path("/run/policy.txt").write_text("invalid rule\\n")
+time.sleep(1.6)
+assert probe(da) == "source=10.1.0.2"
+assert probe(ta) == "source=198.51.100.1"
+print("invalid reload retained both mappings")
+
+def physical_dns(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(0.5)
+        try:
+            wire = query("tunnel.example", 0x3400)
+            sock.sendto(wire, ("10.1.0.1", port))
+            return sock.recv(512) == wire
+        except OSError:
+            return False
+
+assert physical_dns(5300)
+assert not physical_dns(53)
+subprocess.run(["ip", "route", "del", "default", "dev", "proto0", "table", "171"], check=True)
+assert subprocess.run(["ip", "route", "get", "198.51.100.2", "mark", "0x71"],
+                      capture_output=True).returncode != 0
+assert physical_dns(5300)
+assert not physical_dns(53)
+print("missing TUN route blocks tunnel traffic and external DNS")
 PY
 
 echo "PASS: split tunneling ${1-}"

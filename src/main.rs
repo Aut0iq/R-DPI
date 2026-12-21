@@ -174,7 +174,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             keys.back.pad = pad;
             keys.front.jitter = jitter;
             keys.back.jitter = jitter;
+            if tcp && (reliable || dns.is_some() || policy.is_some() || geo.is_some()) {
+                return Err("--reliable, --dns, --policy and --geoip require UDP".into());
+            }
             let tun = tun::Tun::open(dev, client)?;
+            let maximum = rdpi::wire::udp_mtu(pad, reliable);
+            if !tcp && tun.mtu() > maximum {
+                return Err(format!("set TUN MTU <= {maximum} for --pad {pad} (reliable={reliable})").into());
+            }
             match (role.as_str(), tcp) {
                 ("x", false) => node::exit(peer, tun, keys, reliable, dns)?,
                 ("x", true) => tcpnode::exit(peer, tun, keys, cfg)?,

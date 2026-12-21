@@ -50,9 +50,15 @@ if [ -n "${DROP_FRAG:-}" ]; then
     done
 fi
 
+# The two UDP modes have different encapsulation budgets.
+min_v6_link=1362
+for flag in "$@"; do
+    if [ "$flag" = --reliable ]; then min_v6_link=1370; fi
+done
+export min_v6_link
 for ns in c x; do
     ip -n "$ns" tuntap add dev proto0 mode tun
-    ip -n "$ns" link set dev proto0 mtu 1358 up
+    ip -n "$ns" link set dev proto0 mtu "${TUN_MTU:-1358}" up
 done
 ip -n c addr add 10.77.0.2/30 dev proto0
 ip -n x addr add 10.77.0.1/30 dev proto0
@@ -102,22 +108,30 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     print("observed exit:", addr[0])
     sock.sendto(data[::-1], addr)
 
-v6echo.settimeout(12)
-data, addr = v6echo.recvfrom(2048)
-assert addr[0] == "2001:db8:1::1", addr  # masqueraded to the exit link address
-print("observed exit v6:", addr[0])
-v6echo.sendto(data[::-1], addr)
-v6echo.close()
+if int(os.environ.get("LINK_MTU", "1500")) < int(os.environ["min_v6_link"]):
+    v6echo.settimeout(1)
+    try:
+        v6echo.recvfrom(2048)
+        raise AssertionError("IPv6 reached peer below minimum MTU")
+    except TimeoutError:
+        print("IPv6 blocked below minimum MTU")
+else:
+    v6echo.settimeout(12)
+    data, addr = v6echo.recvfrom(2048)
+    assert addr[0] == "2001:db8:1::1", addr  # masqueraded to the exit link address
+    print("observed exit v6:", addr[0])
+    v6echo.sendto(data[::-1], addr)
+    v6echo.close()
 
-conn6, peer6 = listener6.accept()
-assert peer6[0] == "2001:db8:1::1", peer6
-with conn6:
-    conn6.settimeout(10)
-    digest6 = hashlib.sha256()
-    while block := conn6.recv(16384):
-        digest6.update(block)
-    conn6.sendall(digest6.digest())
-listener6.close()
+    conn6, peer6 = listener6.accept()
+    assert peer6[0] == "2001:db8:1::1", peer6
+    with conn6:
+        conn6.settimeout(10)
+        digest6 = hashlib.sha256()
+        while block := conn6.recv(16384):
+            digest6.update(block)
+        conn6.sendall(digest6.digest())
+    listener6.close()
 
 conn, peer = listener.accept()
 assert peer[0] == "198.51.100.1"
@@ -150,25 +164,36 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     else:
         raise RuntimeError("no response through the cascade")
 # IPv6 through the tunnel first: UDP echo then a TCP digest exchange.
-data6 = os.urandom(640)
-with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock6:
-    sock6.settimeout(0.25)
-    for _ in range(40):
-        sock6.sendto(data6, ("2001:db8:1::2", 9000))
+if int(os.environ.get("LINK_MTU", "1500")) < int(os.environ["min_v6_link"]):
+    # Even without padding a 1280-byte IPv6 packet cannot fit.
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock6:
+        sock6.settimeout(0.5)
+        sock6.sendto(b"blocked", ("2001:db8:1::2", 9000))
         try:
-            response6, addr6 = sock6.recvfrom(2048)
+            sock6.recvfrom(2048)
+            raise AssertionError("IPv6 enabled below minimum MTU")
         except TimeoutError:
-            continue
-        assert addr6[:2] == ("2001:db8:1::2", 9000) and response6 == data6[::-1]
-        break
-    else:
-        raise RuntimeError("no IPv6 response through the cascade")
-data6big = os.urandom(128 * 1024)
-with socket.create_connection(("2001:db8:1::2", 9002), timeout=10) as conn6:
-    conn6.sendall(data6big)
-    conn6.shutdown(socket.SHUT_WR)
-    assert conn6.recv(32, socket.MSG_WAITALL) == hashlib.sha256(data6big).digest()
-print("IPv6 UDP 640 bytes + TCP 128 KiB verified")
+            pass
+else:
+    data6 = os.urandom(640)
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock6:
+        sock6.settimeout(0.25)
+        for _ in range(40):
+            sock6.sendto(data6, ("2001:db8:1::2", 9000))
+            try:
+                response6, addr6 = sock6.recvfrom(2048)
+            except TimeoutError:
+                continue
+            assert addr6[:2] == ("2001:db8:1::2", 9000) and response6 == data6[::-1]
+            break
+        else:
+            raise RuntimeError("no IPv6 response through the cascade")
+    data6big = os.urandom(128 * 1024)
+    with socket.create_connection(("2001:db8:1::2", 9002), timeout=10) as conn6:
+        conn6.sendall(data6big)
+        conn6.shutdown(socket.SHUT_WR)
+        assert conn6.recv(32, socket.MSG_WAITALL) == hashlib.sha256(data6big).digest()
+    print("IPv6 UDP 640 bytes + TCP 128 KiB verified")
 
 data = os.urandom(256 * 1024)
 with socket.create_connection(("198.51.100.2", 9001), timeout=10) as conn:

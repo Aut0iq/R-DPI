@@ -91,6 +91,10 @@ impl Tun {
         Ok(tun)
     }
 
+    pub fn mtu(&self) -> usize {
+        self.mtu
+    }
+
     pub fn fd(&self) -> RawFd {
         self.file.as_raw_fd()
     }

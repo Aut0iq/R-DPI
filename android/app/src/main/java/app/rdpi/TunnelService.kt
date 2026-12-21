@@ -296,9 +296,11 @@ class TunnelService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1").addDnsServer("9.9.9.9")
             .setBlocking(false).setConfigureIntent(openApp())
-        // VpnService blocks an unconfigured family. Do not call allowFamily
-        // or add IPv6 exclusions on the IPv4-only installer profile.
-        if (ipv6) builder.addAddress(client6, 64).addRoute("::", 0)
+        // Always capture both families before applying DIRECT exceptions.
+        // Without IPv6 egress no tunnel IPv6 source is assigned. Only the
+        // derived client6 source is ever admitted by the native TUN filter.
+        builder.addRoute("::", 0)
+        if (ipv6) builder.addAddress(client6, 64)
         for (pkg in Vault(this).excluded()) {
             try {
                 builder.addDisallowedApplication(pkg)
@@ -318,17 +320,19 @@ class TunnelService : VpnService() {
             val started = System.nanoTime()
             var count = 0
             for (prefix in split.cidrs) {
-                if (!ipv6 && prefix.address is java.net.Inet6Address) continue
                 builder.excludeRoute(prefix)
                 count++
             }
             for (cc in split.countries) {
                 for (prefix in Split.zone(this, cc, false)) { builder.excludeRoute(prefix); count++ }
-                if (ipv6) for (prefix in Split.zone(this, cc, true)) { builder.excludeRoute(prefix); count++ }
+                for (prefix in Split.zone(this, cc, true)) { builder.excludeRoute(prefix); count++ }
             }
             android.util.Log.i("rdpi", "split: $count excluded routes prepared in " +
                 ((System.nanoTime() - started) / 1_000_000) + "ms")
         }
+        // More-specific DNS routes win even when a DIRECT country includes
+        // a configured resolver.
+        builder.addRoute("1.1.1.1", 32).addRoute("9.9.9.9", 32)
         val current = Thread.currentThread()
         if (stopped || current !== worker) return
         val tun = builder.establish()

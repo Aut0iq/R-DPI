@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::session::{CLOCK_SKEW, Exchange, Keys, MAX_INIT, MIN_INIT};
 use crate::transport::Transport;
 use crate::tun::Tun;
-use crate::wire::{Channel, Kind, MAX_WIRE};
+use crate::wire::{Channel, Kind, MAX_WIRE, OVERHEAD};
 
 const IDLE: Duration = Duration::from_secs(75);
 const PENDING: Duration = Duration::from_secs(20);
@@ -199,6 +199,8 @@ struct Circuit {
     // Jittered sends wait here; due times never decrease within the queue, so
     // per-stream ordering survives independent per-frame delays (spec section 7).
     queue: VecDeque<(Instant, bool, Vec<u8>)>,
+    queued_bytes: usize,
+    dropped: u64,
     sched: Instant,
 }
 
@@ -230,11 +232,23 @@ impl Circuit {
             peer_limit: usize::MAX,
             limit_sent: None,
             queue: VecDeque::new(),
+            queued_bytes: 0,
+            dropped: 0,
             sched: now,
         }
     }
 
     fn enqueue(&mut self, bytes: Vec<u8>, up: bool, jitter_ns: u64) {
+        // Bound memory even with maximum jitter and a fast producer. Only
+        // endpoints retransmit reliable messages. R never retries IP traffic.
+        if self.queued_bytes + bytes.len() > 256 * 1024 {
+            self.dropped += 1;
+            if self.dropped.is_power_of_two() {
+                eprintln!("UDP queue full: {} dropped, {} bytes pending", self.dropped, self.queued_bytes);
+            }
+            return;
+        }
+        self.queued_bytes += bytes.len();
         let earliest = Instant::now() + Duration::from_nanos(jitter_ns);
         let due = earliest.max(self.sched);
         self.sched = due;
@@ -262,6 +276,7 @@ impl Circuit {
                 _ => {}
             }
             let (_, up, bytes) = self.queue.pop_front().unwrap();
+            self.queued_bytes -= bytes.len();
             let result = if up {
                 match device {
                     Device::Upstream(sock) => send(sock, None, &bytes),
@@ -292,8 +307,8 @@ impl Circuit {
         let rel = if reliable { 8 } else { 0 };
         let own = self
             .front_limit
-            .saturating_sub(27 + 27 + rel);
-        let learned = self.peer_limit.saturating_sub(27 + rel);
+            .saturating_sub(2 * OVERHEAD + rel);
+        let learned = self.peer_limit.saturating_sub(OVERHEAD + rel);
         own.min(learned).min(crate::wire::MTU)
     }
 
@@ -316,7 +331,7 @@ impl Circuit {
             return Ok(());
         }
         self.limit_sent = Some(Instant::now());
-        let value = ((limit - 27) as u16).to_be_bytes();
+        let value = ((limit - OVERHEAD) as u16).to_be_bytes();
         if let Some(frame) = self.front.seal(Kind::Limit, &value) {
             send(listener, Some(self.peer), &frame)?;
         }
@@ -356,19 +371,20 @@ impl Circuit {
         let ok = match (&mut self.payload, device) {
             (Payload::Transit(back), Device::Upstream(_)) => {
                 // R never has an E profile. The authenticated body is copied unchanged.
+                if outer.body.len() + OVERHEAD > self.back_limit {
+                    self.offer_limit(listener, device)?;
+                    return Ok(true);
+                }
                 let jitter = back.jitter_ns();
                 let Some(packet) = back.seal_with_limit(Kind::Relay, &outer.body, self.back_limit) else {
                     return Ok(false);
                 };
-                if packet.len() > self.back_limit {
-                    self.offer_limit(listener, device)?;
-                    return Ok(true);
-                }
                 self.enqueue(packet, true, jitter);
                 true
             }
             (Payload::Endpoint(flow), Device::Local { tun, client, .. }) => {
                 flow.receive(&outer.body, Instant::now(), |p| {
+                    if cap < 1280 && p[0] >> 4 == 6 { return Ok(false); }
                     crate::tun::clamp_mss(p, cap);
                     tun.deliver(p, !client)
                 })?
@@ -386,9 +402,6 @@ impl Circuit {
         let Some(msg) = self.front.seal_with_limit(Kind::Relay, inner, self.front_limit) else {
             return Ok(());
         };
-        if msg.len() > self.front_limit {
-            return Ok(());
-        }
         self.enqueue(msg, false, jitter);
         Ok(())
     }
@@ -421,6 +434,7 @@ impl Circuit {
             (&mut self.payload, device)
         {
             if let Some(mut ip) = tun.read(*client)? {
+                if cap < 1280 && ip[0] >> 4 == 6 { return Ok(()); }
                 if ip.len() > cap {
                     if let Some(ptb) = crate::tun::fragmentation_needed(&ip, cap) {
                         let _ = tun.deliver(&ptb, !client);
@@ -1007,7 +1021,7 @@ impl Server {
             };
             if let Some(frame) = frame {
                 if frame.kind == Kind::Relay {
-                    if frame.body.len() + 27 > active.front_limit {
+                    if frame.body.len() + OVERHEAD > active.front_limit {
                         return active.offer_limit(&self.sock, &self.device);
                     }
                     return active.outbound(&frame.body);

@@ -251,7 +251,7 @@ class Provisioner(
                 }
                 val profile = Profile(
                     hosts[0].ip, 41001, "10.77.0.2", keys.role('c'),
-                    tcp = maskMode > 0, mask = if (maskMode > 0) cover else null
+                    tcp = true, mask = if (maskMode > 0) cover else null
                 )
                 vault.save(profile, deployment)
                 return profile

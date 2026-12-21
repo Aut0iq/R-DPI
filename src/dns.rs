@@ -44,6 +44,7 @@ fn question_copy(wire: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = wire[..end].to_vec();
+    out[3] &= !0x20; // Synthetic answers do not carry the upstream AD assertion.
     for count in [6, 8, 10] {
         // ancount, nscount, arcount zeroed, qdcount kept
         out[count] = 0;
@@ -280,7 +281,10 @@ pub fn rewrite_answers(
         }
         if rtype == 1 && class == 1 && rdlen == 4 {
             let real = Ipv4Addr::new(wire[rdata], wire[rdata + 1], wire[rdata + 2], wire[rdata + 3]);
-            let alias = pool.alloc(qname, real, Duration::from_secs(ttl.min(3600).max(30).into()), now)?;
+            let ttl = ttl.clamp(30, 3600);
+            let alias = pool.alloc(qname, real, Duration::from_secs(ttl.into()), now)?;
+            wire[3] &= !0x20;
+            wire[at + 4..at + 8].copy_from_slice(&ttl.to_be_bytes());
             wire[rdata..rdata + 4].copy_from_slice(&alias.octets());
             out.push((alias, real, ttl));
         }
@@ -411,7 +415,10 @@ mod tests {
         wire.extend_from_slice(&[0, 0, 1, 0, 1]);
         let qend = wire.len();
         wire.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 7]);
+        wire[3] |= 0x20;
+        assert_eq!(empty_answer(&wire).unwrap()[3] & 0x20, 0);
         let pairs = rewrite_answers(&mut wire, "www.example.com", &mut pool, now).unwrap();
+        assert_eq!(wire[3] & 0x20, 0);
         assert_eq!(pairs.len(), 1);
         let (alias, real, _ttl) = pairs[0];
         assert_eq!(real, std::net::Ipv4Addr::new(203, 0, 113, 7));
