@@ -52,27 +52,43 @@ class TunnelService : VpnService() {
 
     // tun RX/TX are kernel-side counters: RX is what the app injected back
     // (user download), TX is what the kernel routed into the tunnel (upload).
-    // Physical-minus-uid subtraction for a "direct" shoulder was dropped: the
-    // two accounting systems never match, so the difference was pure noise.
-    private data class Counters(val rx: Long, val tx: Long, val at: Long)
+    // The direct shoulder is physical interfaces minus this app's own uid:
+    // everything physical that is not the VPN outer transport is bypass
+    // traffic (split rules, disallowed apps). Both are monotonic counters
+    // since boot sampled in the same tick, so the delta subtraction is exact;
+    // per-cpu accounting batching only jitters and is absorbed by the EMA.
+    private data class Counters(
+        val rx: Long, val tx: Long,
+        val prx: Long, val ptx: Long,
+        val ownRx: Long, val ownTx: Long,
+        val at: Long
+    )
     private var lastCounters: Counters? = null
-    private var smoothRx = 0.0
-    private var smoothTx = 0.0
+    private val smooth = DoubleArray(4)
     private var meterStarted = false
 
     private fun counters(): Counters {
         var rx = 0L; var tx = 0L
+        var prx = 0L; var ptx = 0L
         try {
             for (line in java.io.File("/proc/net/dev").readLines().drop(2)) {
                 val colon = line.indexOf(':')
                 if (colon < 0) continue
                 val name = line.substring(0, colon).trim()
-                if (!name.startsWith("tun")) continue
+                if (name == "lo" || name.startsWith("dummy") || name.startsWith("veth")) continue
                 val f = line.substring(colon + 1).trim().split(Regex("\\s+"))
-                rx += f[0].toLong(); tx += f[8].toLong()
+                val irx = f[0].toLong(); val itx = f[8].toLong()
+                if (name.startsWith("tun")) { rx += irx; tx += itx } else { prx += irx; ptx += itx }
             }
         } catch (_: Exception) {}
-        return Counters(rx, tx, System.nanoTime())
+        val uid = android.os.Process.myUid()
+        val ownRx = android.net.TrafficStats.getUidRxBytes(uid)
+        val ownTx = android.net.TrafficStats.getUidTxBytes(uid)
+        return Counters(
+            rx, tx, prx, ptx,
+            if (ownRx < 0) 0 else ownRx, if (ownTx < 0) 0 else ownTx,
+            System.nanoTime()
+        )
     }
 
     private fun speedText(now: Counters, prev: Counters): String {
@@ -80,15 +96,23 @@ class TunnelService : VpnService() {
         if (dt <= 0) return ""
         // EMA over the 1.5 s samples: kills single-sample jitter, stays
         // responsive to real speedtest-scale changes within seconds.
-        val sampleRx = (now.rx - prev.rx) * 8 / dt
-        val sampleTx = (now.tx - prev.tx) * 8 / dt
-        smoothRx = if (smoothRx == 0.0) sampleRx else smoothRx * 0.5 + sampleRx * 0.5
-        smoothTx = if (smoothTx == 0.0) sampleTx else smoothTx * 0.5 + sampleTx * 0.5
-        val peak = maxOf(smoothRx, smoothTx)
+        // Negative subtraction jitter clamps to zero: speed cannot be negative.
+        val raw = doubleArrayOf(
+            (now.rx - prev.rx) * 8 / dt,
+            (now.tx - prev.tx) * 8 / dt,
+            ((now.prx - prev.prx) - (now.ownRx - prev.ownRx)) * 8 / dt,
+            ((now.ptx - prev.ptx) - (now.ownTx - prev.ownTx)) * 8 / dt
+        )
+        for (i in 0..3) {
+            val sample = if (raw[i] > 0) raw[i] else 0.0
+            smooth[i] = if (smooth[i] == 0.0) sample else smooth[i] * 0.5 + sample * 0.5
+        }
+        val peak = smooth.max()
         val div = if (peak >= 900_000) 1e6 else 1e3
         val unit = if (peak >= 900_000) "Мбит/с" else "Кбит/с"
         val f = { v: Double -> String.format(java.util.Locale("ru"), "%.1f", (v / div)).replace('.', ',') }
-        return " · ↓" + f(smoothRx) + " ↑" + f(smoothTx) + " " + unit
+        return " · VPN ↓" + f(smooth[0]) + " ↑" + f(smooth[1]) +
+            " · напр. ↓" + f(smooth[2]) + " ↑" + f(smooth[3]) + " " + unit
     }
 
     private fun meter() {
