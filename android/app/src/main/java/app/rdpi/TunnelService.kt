@@ -75,10 +75,15 @@ class TunnelService : VpnService() {
     // type classifies the leg, no interface-name guessing. Networks without
     // a transport we count (WiFi Aware, WiFi Direct, ePDG voice) are skipped:
     // they carry no user payload worth displaying.
+    private var meterDiag = 0
+
     private fun counters(): Counters {
         var rx = 0L; var tx = 0L
         var prx = 0L; var ptx = 0L
+        val diag = ++meterDiag % 10 == 1
+        val seen = StringBuilder()
         if (Build.VERSION.SDK_INT >= 31) try {
+            var vpnSeen = false
             val cm = getSystemService(android.net.ConnectivityManager::class.java)
             for (net in cm.allNetworks) {
                 val caps = cm.getNetworkCapabilities(net) ?: continue
@@ -86,7 +91,9 @@ class TunnelService : VpnService() {
                 val irx = android.net.TrafficStats.getRxBytes(iface)
                 val itx = android.net.TrafficStats.getTxBytes(iface)
                 if (irx < 0 || itx < 0) continue
+                if (diag) seen.append("net:").append(iface).append(" rx=").append(irx).append(if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) " vpn" else " phys").append(' ')
                 if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    vpnSeen = true
                     rx += irx; tx += itx
                 } else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
                     caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ||
@@ -94,6 +101,18 @@ class TunnelService : VpnService() {
                     prx += irx; ptx += itx
                 }
             }
+            // The system's own VPN network is hidden from the VPN provider
+            // app in allNetworks, so the tunnel leg falls back to a blind
+            // probe of the well-known tun names netd accounts bytes under.
+            if (!vpnSeen) {
+                for (i in 0..3) {
+                    val irx = android.net.TrafficStats.getRxBytes("tun" + i)
+                    val itx = android.net.TrafficStats.getTxBytes("tun" + i)
+                    if (diag) seen.append("probe:tun").append(i).append(" rx=").append(irx).append(' ')
+                    if (irx >= 0 && itx >= 0) { rx += irx; tx += itx }
+                }
+            }
+            if (diag) android.util.Log.i("rdpi-meter", seen.toString())
         } catch (_: Exception) {
             // Metering is a nicety; it must never take the tunnel down.
         }
