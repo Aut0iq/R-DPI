@@ -1,0 +1,23 @@
+[Unit]
+Description=R-DPI optional download queue for the TCP exit
+Requires=rdpi-net.service
+After=rdpi-net.service
+PartOf=rdpi-net.service
+Before=rdpi-x-tcp.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Example for a measured path. Override with systemctl edit rdpi-queue.
+Environment=DOWNLINK=24mbit
+Environment=PATH_RTT=170ms
+# Refuse to replace an administrator's explicit qdisc. Remove only our handle.
+ExecStart=/usr/sbin/tc qdisc add dev rdpi1 root handle 771: cake bandwidth ${DOWNLINK} besteffort flows rtt ${PATH_RTT} overhead 120
+ExecStop=/usr/sbin/tc qdisc del dev rdpi1 root handle 771:
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=rdpi-x-tcp.service
