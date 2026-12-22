@@ -1,6 +1,7 @@
 # R-DPI (Retarded-DPI)
 
 [![ci](https://github.com/Aut0iq/R-DPI/actions/workflows/ci.yml/badge.svg)](https://github.com/Aut0iq/R-DPI/actions/workflows/ci.yml)
+[Лицензия MIT](LICENSE)
 
 R-DPI — каскадный VPN-протокол для Linux с основным транспортом TCP и дополнительным UDP. В командной строке для TCP укажите <code>--tcp</code>. Без флага сохраняется совместимость с UDP-конфигурациями. Один исполняемый файл `proto` работает в трёх режимах. **R одновременно работает сервером для C и клиентом для X.** На X заканчивается сквозное шифрование, а Linux отправляет IP-пакеты через внешний интерфейс.
 
