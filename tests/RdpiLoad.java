@@ -33,7 +33,8 @@ public final class RdpiLoad {
     public static void main(String[] args) throws IOException {
         verifyExit(args[0]);
         boolean upload = args[1].equals("up");
-        int size = upload ? 3000000 : 8000000;
+        int size = args.length == 3 ? Integer.parseInt(args[2]) : (upload ? 3000000 : 8000000);
+        if (size <= 0 || size > 8000000) throw new IllegalArgumentException("invalid size");
         byte[] buffer = new byte[32768];
         HttpURLConnection conn = request(upload ? "__up" : "__down?bytes=" + size);
         if (upload) {

@@ -121,6 +121,14 @@ fn active_survives_duplicate_and_unconfirmed_successor() {
     put(&mut repeat, &active.hello);
     assert_eq!(repeat.read(&mut [0]).unwrap(), 0);
     active.check(false);
+    // Completing both hellos is not sufficient. Withhold READY until the
+    // candidate deadline expires and exercise the old link all the while.
+    let mut abandoned = Client::open(relay);
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_secs(1));
+        active.check(false);
+    }
+    assert_eq!(abandoned.socket.read(&mut [0]).unwrap(), 0);
     let mut next = Client::open(relay);
     let mut packet = [0; 20];
     packet[0] = 0x45;
