@@ -1,0 +1,168 @@
+//! Bound only unsent TCP data. The kernel owns the congestion window, loss
+//! recovery and in-flight bytes. State belongs to one socket, not to a profile.
+use std::os::fd::RawFd;
+use std::time::{Duration, Instant};
+
+const SAMPLE: Duration = Duration::from_millis(250);
+const MIN: usize = 8 * 1024;
+const MAX: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Default)]
+struct Stats {
+    acked: u64,
+    retrans: u32,
+    rtt_us: u32,
+    min_rtt_us: u32,
+}
+
+impl Stats {
+    // Linux and Android share the append-only UAPI struct tcp_info. Some
+    // Android libc bindings expose only its older prefix. Check returned size
+    // before reading tcpi_bytes_acked and the optional tcpi_min_rtt.
+    fn read(fd: RawFd) -> Option<Self> {
+        let mut words = [0u32; 38];
+        let mut len = std::mem::size_of_val(&words) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                words.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len < 128 || words[17] == 0 {
+            return None;
+        }
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&words[30].to_ne_bytes());
+        bytes[4..].copy_from_slice(&words[31].to_ne_bytes());
+        Some(Self {
+            acked: u64::from_ne_bytes(bytes),
+            retrans: words[25],
+            rtt_us: words[17],
+            min_rtt_us: if len >= 152 { words[37] } else { 0 },
+        })
+    }
+}
+
+pub(crate) struct Queue {
+    sampled: Instant,
+    last: Option<Stats>,
+    limit: usize,
+}
+
+impl Queue {
+    pub fn new(fd: RawFd) -> Self {
+        let last = Stats::read(fd);
+        let limit = if last.is_some() { MAX / 2 } else { MAX };
+        set_lowat(fd, limit);
+        Self {
+            sampled: Instant::now(),
+            last,
+            limit,
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn refresh(&mut self, fd: RawFd) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.sampled);
+        if elapsed < SAMPLE {
+            return;
+        }
+        self.sampled = now;
+        let sample = Stats::read(fd);
+        let old = self.last;
+        self.last = sample;
+        let limit = match (old, sample) {
+            (_, None) => MAX,
+            (Some(prev), Some(cur)) if elapsed <= Duration::from_secs(2) => {
+                next_limit(self.limit, prev, cur, elapsed)
+            }
+            _ => MAX / 2,
+        };
+        if self.limit != limit {
+            self.limit = limit;
+            set_lowat(fd, limit);
+        }
+    }
+}
+
+fn next_limit(current: usize, prev: Stats, cur: Stats, elapsed: Duration) -> usize {
+    let base = match cur.min_rtt_us {
+        0 | u32::MAX => cur.rtt_us,
+        other => other,
+    };
+    let congested =
+        cur.retrans != prev.retrans || cur.rtt_us.saturating_sub(base) > (base / 2).max(15_000);
+    if congested {
+        return MIN;
+    }
+    let bytes = cur.acked.saturating_sub(prev.acked);
+    if bytes == 0 {
+        return current;
+    }
+    // Budget a small fraction of one RTT in userspace, at most 25 ms.
+    // Round up to page-sized steps and smooth recovery after loss.
+    let budget_us = (base / 8).clamp(4_000, 25_000);
+    let target = (u128::from(bytes) * u128::from(budget_us) / elapsed.as_micros())
+        .clamp(MIN as u128, MAX as u128) as usize;
+    ((current + target) / 2).next_multiple_of(4096).min(MAX)
+}
+
+fn set_lowat(fd: RawFd, limit: usize) {
+    // Keep the OS's send/receive autotuning and BDP intact. Unsupported
+    // kernels still get the application queue bound.
+    let bytes = (limit / 2) as u32;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&bytes as *const u32).cast(),
+            std::mem::size_of_val(&bytes) as _,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn loss_and_delay_shrink_only_the_unsent_queue() {
+        let s = Stats {
+            rtt_us: 150_000,
+            min_rtt_us: 140_000,
+            ..Stats::default()
+        };
+        let fast = Stats {
+            acked: 4_000_000,
+            ..s
+        };
+        let slow = Stats { acked: 32_000, ..s };
+        assert!(next_limit(MAX / 2, s, fast, SAMPLE) > MAX / 2);
+        assert!(next_limit(MAX / 2, s, slow, SAMPLE) < MAX / 2);
+        assert_eq!(
+            next_limit(MAX, s, Stats { retrans: 1, ..fast }, SAMPLE),
+            MIN
+        );
+        assert_eq!(
+            next_limit(
+                MAX,
+                s,
+                Stats {
+                    rtt_us: 300_000,
+                    ..fast
+                },
+                SAMPLE
+            ),
+            MIN
+        );
+        assert_eq!(next_limit(MAX, s, s, SAMPLE), MAX);
+        assert!(next_limit(MIN, s, fast, SAMPLE) > MIN);
+    }
+}

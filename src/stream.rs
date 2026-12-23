@@ -8,7 +8,6 @@ use crate::wire::MAX_WIRE;
 
 // Pause the producer at this watermark. Always finish the current, bounded
 // batch: the relay may add padding when it re-encodes each incoming frame.
-const WATERMARK: usize = 64 * 1024;
 const READ_BATCH: usize = 32 * 1024;
 
 #[derive(Clone)]
@@ -27,6 +26,7 @@ pub struct Pipe {
     stream: TcpStream,
     input: VecDeque<u8>,
     output: VecDeque<u8>,
+    queue: crate::queue::Queue,
     raw: VecDeque<u8>,
     shape: Option<(String, bool)>,
     skip: usize,
@@ -58,8 +58,6 @@ impl Pipe {
             }
         }
         for (opt, val) in [
-            // Let poll signal backpressure before the kernel queues megabytes.
-            (libc::TCP_NOTSENT_LOWAT, 32 * 1024i32),
             (libc::TCP_KEEPIDLE, 30i32),
             (libc::TCP_KEEPINTVL, 10),
             (libc::TCP_KEEPCNT, 3),
@@ -87,6 +85,7 @@ impl Pipe {
             stream,
             input: VecDeque::new(),
             output: VecDeque::new(),
+            queue: crate::queue::Queue::new(fd),
             raw: VecDeque::new(),
             shape: None,
             skip: 0,
@@ -134,7 +133,11 @@ impl Pipe {
     }
 
     pub fn can_queue(&self) -> bool {
-        self.output.len() < WATERMARK
+        self.output.len() < self.queue.limit()
+    }
+
+    pub fn read_budget(&self) -> usize {
+        self.queue.limit().saturating_sub(self.output.len()).clamp(MAX_WIRE + 7, READ_BATCH)
     }
 
     pub fn queue(&mut self, frame: &[u8]) {
@@ -149,6 +152,7 @@ impl Pipe {
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
+        self.queue.refresh(self.stream.as_raw_fd());
         while !self.output.is_empty() {
             let contiguous = self.output.as_slices().0;
             match self.stream.write(contiguous) {
@@ -165,10 +169,15 @@ impl Pipe {
     // Reads one bounded batch and appends complete frames to `out`.
     // A clean close or any socket error is fatal to the circuit.
     pub fn receive(&mut self, out: &mut Vec<Vec<u8>>) -> io::Result<()> {
+        self.receive_batch(out, READ_BATCH)
+    }
+
+    pub fn receive_batch(&mut self, out: &mut Vec<Vec<u8>>, budget: usize) -> io::Result<()> {
         let mut buf = [0u8; READ_BATCH];
+        let budget = budget.clamp(1, READ_BATCH);
         let mut got = 0usize;
         loop {
-            match self.stream.read(&mut buf[got..]) {
+            match self.stream.read(&mut buf[got..budget]) {
                 Ok(0) if got != 0 => break,
                 Ok(0) => {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "pipe closed"));
@@ -186,7 +195,7 @@ impl Pipe {
                         self.input.extend(&buf[got..got + n]);
                     }
                     got += n;
-                    if got == READ_BATCH {
+                    if got == budget {
                         break;
                     }
                 }

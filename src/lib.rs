@@ -5,6 +5,7 @@ pub mod node;
 pub mod tcpnode;
 mod shape;
 mod stream;
+mod queue;
 pub mod session;
 mod transport;
 pub mod tun;
