@@ -89,7 +89,8 @@ internal fun OrbitGlobe(route: Route, online: Boolean) {
             }
         }
     }
-    val pins = remember(route) { listOfNotNull(route.relay, route.exit).distinct().map { it.vector() } }
+    val pins = remember(route) { route.stops.filterNotNull().distinct().associateWith { it.vector() } }
+    val legs = remember(route) { route.legs }
     Canvas(Modifier.fillMaxWidth().aspectRatio(1.42f)
         .semantics { contentDescription = "Карта маршрута. Проведите по горизонтали для вращения" }
         .pointerInput(route) {
@@ -116,13 +117,15 @@ internal fun OrbitGlobe(route: Route, online: Boolean) {
                     androidx.compose.ui.geometry.Size(2.74f*r,.92f*r), style = Stroke(.7.dp.toPx()))
             }
         }
-        val visible = pins.mapNotNull {
-            val p = camera.project(it)
+        val visible = pins.mapValues { (_, v) ->
+            val p = camera.project(v)
             if (p.z <= 0) null else c + Offset(p.x.toFloat(), p.y.toFloat()) * r
         }
         val tint = if (online) Lime else Color(0xff9fbbb1)
-        if (visible.size == 2) {
-            val (a, b) = visible
+        val step = (phase / 2.8f) % legs.size.coerceAtLeast(1)
+        for ((i, leg) in legs.withIndex()) {
+            val a = visible[leg.first] ?: continue
+            val b = visible[leg.second] ?: continue
             val delta = b - a
             val normal = Offset(delta.y, -delta.x) * (1f / delta.getDistance().coerceAtLeast(.1f))
             val bend = (a + b) * .5f + normal * (if (normal.y > 0) -.66f * r else .66f * r)
@@ -132,19 +135,23 @@ internal fun OrbitGlobe(route: Route, online: Boolean) {
             }
             drawPath(arc, tint.copy(alpha = .14f), style = Stroke(5.dp.toPx()))
             drawPath(arc, tint, style = Stroke(1.5.dp.toPx()))
-            if (online) {
-                val t = (phase / 2.8f) % 1f
+            if (online && step.toInt() == i) {
+                val t = step - i
                 val u = 1f - t
                 drawCircle(Color.White, 2.3.dp.toPx(), a*(u*u) + bend*(2*u*t) + b*(t*t))
             }
         }
-        val radius = if (visible.size == 2) min(6.dp.toPx(), (visible[0]-visible[1]).getDistance()*.35f)
-            .coerceAtLeast(2.dp.toPx()) else 6.dp.toPx()
-        for (p in visible) {
+        for ((place, pin) in visible) {
+            val p = pin ?: continue
+            var radius = 6.dp.toPx()
+            for ((other, value) in visible) {
+                if (other != place && value != null)
+                    radius = min(radius, (p - value).getDistance() * .35f).coerceAtLeast(2.dp.toPx())
+            }
             drawCircle(tint.copy(alpha = .17f), radius*2.15f, p)
             drawCircle(ocean, radius*1.35f, p)
             drawCircle(tint, radius*1.35f, p, style = Stroke(1.dp.toPx()))
-            drawCircle(tint, radius*.73f, p)
+            drawCircle(if (place == route.client) Color.White else tint, radius*.73f, p)
         }
     }
 }

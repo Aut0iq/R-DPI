@@ -29,6 +29,20 @@ class OrbitTest {
         assertNull(Place.parse("XX 0 0"))
     }
 
+    @Test fun arcsConnectOnlyAdjacentVisibleRoles() {
+        val c = Place("RU", 43.1, 131.9)
+        val r = Place("RU", 55.75, 37.62)
+        val x = Place("FI", 60.17, 24.94)
+        val route = Route(r, x, c)
+        assertEquals(listOf(c to r, r to x), route.legs)
+        assertTrue(Route(null, x, c).legs.isEmpty())
+        assertEquals(listOf(c to r), Route(r, r, c).legs)
+        for (angle in -28..28) {
+            val camera = Projection(route.centre.lat, route.centre.lon + angle)
+            assertTrue(route.stops.all { camera.project(it!!.vector()).z > 0 })
+        }
+    }
+
     @Test fun rotationAndDateline() {
         val eu = Place("FI", 60.17, 24.94)
         val v = Projection(eu.lat, eu.lon).project(eu.vector())

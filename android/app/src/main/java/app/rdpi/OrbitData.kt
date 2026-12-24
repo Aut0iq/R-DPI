@@ -43,15 +43,19 @@ internal data class Place(val country: String, val lat: Double, val lon: Double)
 }
 
 internal data class Vec(val x: Double, val y: Double, val z: Double)
-internal data class Route(val relay: Place? = null, val exit: Place? = null) {
+internal data class Route(val relay: Place? = null, val exit: Place? = null, val client: Place? = null) {
+    val stops get() = listOf(client, relay, exit)
+    val legs get() = stops.zipWithNext().mapNotNull { (a, b) ->
+        if (a == null || b == null || a == b) null else a to b
+    }
     val centre: Place get() {
-        val a = relay ?: return exit ?: Place("", 35.0, 30.0)
-        val b = exit ?: return a
-        val p = a.vector()
-        val q = b.vector()
-        val x = p.x + q.x
-        val z = p.z + q.z
-        val y = p.y + q.y
+        val places = stops.filterNotNull().distinct()
+        val a = places.firstOrNull() ?: return Place("", 35.0, 30.0)
+        if (places.size == 1) return a
+        val vectors = places.map { it.vector() }
+        val x = vectors.sumOf { it.x }
+        val z = vectors.sumOf { it.z }
+        val y = vectors.sumOf { it.y }
         if (hypot(hypot(x, z), y) < 1e-8) return a
         return Place("", Math.toDegrees(atan2(y, hypot(x, z))), Math.toDegrees(atan2(x, z)))
     }

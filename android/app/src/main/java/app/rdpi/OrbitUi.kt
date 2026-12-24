@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
@@ -109,7 +110,8 @@ private fun SessionTime(since: Long) {
 internal fun OrbitRoute(profile: Profile?, status: TunnelState, editable: Boolean, model: ClientModel) {
     val context = LocalContext.current
     val traffic by TunnelService.traffic.collectAsStateWithLifecycle()
-    val route by key(profile) {
+    val clientIp by ClientAddress.value.collectAsStateWithLifecycle()
+    val route by key(profile, clientIp) {
         produceState(Route()) {
             if (profile != null) value = withContext(Dispatchers.IO) {
                 val hints = profile.orbit
@@ -120,7 +122,7 @@ internal fun OrbitRoute(profile: Profile?, status: TunnelState, editable: Boolea
                     }
                 }.getOrNull()
                 fun point(ip: String, pin: String) = Place.parse(pin) ?: runCatching { db?.lookup(ip) }.getOrNull()
-                Route(point(profile.entry, hints.relayPin), point(hints.exit, hints.exitPin))
+                Route(point(profile.entry, hints.relayPin), point(hints.exit, hints.exitPin), point(clientIp, ""))
             }
         }
     }
@@ -140,23 +142,19 @@ internal fun OrbitRoute(profile: Profile?, status: TunnelState, editable: Boolea
     if (profile != null) {
         Surface(onClick = { showRoute = true }, enabled = editable, shape = RoundedCornerShape(20.dp),
             color = Raised, modifier = Modifier.fillMaxWidth()) {
-            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                val entry = route.relay
-                val exit = route.exit
-                if (entry != null || exit != null) {
-                    Box(Modifier.width(52.dp).height(42.dp)) {
-                        Text(entry?.flag ?: "", fontSize = 25.sp)
-                        Text(exit?.flag ?: "", fontSize = 25.sp, modifier = Modifier.align(Alignment.BottomEnd))
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                if (editable) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Маршрут", Modifier.weight(1f), color = Muted, fontSize = 13.sp)
+                        Icon(painterResource(R.drawable.orbit_chevron_right), null, Modifier.size(18.dp), tint = Muted)
                     }
+                    Hop("Телефон", clientIp, route.client)
+                    Hop("Релей", profile.entry, route.relay)
+                    Hop("Выход", profile.orbit.exit, route.exit)
+                } else {
+                    Text("Проверьте адрес релея", color = Muted, fontSize = 13.sp)
+                    Text("${profile.entry}:${profile.port}", color = Ink, fontSize = 16.sp)
                 }
-                Column(Modifier.weight(1f)) {
-                    Text(if (editable) "Маршрут" else "Проверьте адрес релея", color = Muted, fontSize = 13.sp)
-                    val from = entry?.name ?: profile.entry
-                    val to = exit?.name ?: if (profile.orbit.exit.isEmpty()) "Выход не указан" else "Нет данных"
-                    Text(if (editable) "$from → $to" else "${profile.entry}:${profile.port}",
-                        color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                }
-                if (editable) Icon(painterResource(R.drawable.orbit_chevron_right), null, tint = Muted)
             }
         }
         if (editable) {
@@ -167,14 +165,35 @@ internal fun OrbitRoute(profile: Profile?, status: TunnelState, editable: Boolea
                 Rate(false, if (online) traffic.tx else 0.0)
             }
         }
-        if (showRoute) MapDetails(profile, route, { showRoute = false }) { hints ->
-            model.save(profile.mapped(hints)) { showRoute = false }
+        if (showRoute) MapDetails(profile, route, clientIp, status, { showRoute = false }) { hints, ip ->
+            fun finish() {
+                if (ip != clientIp) ClientAddress.observe(context, ip)
+                showRoute = false
+            }
+            if (hints == profile.orbit) finish() else model.save(profile.mapped(hints)) { finish() }
         }
     } else Text("Добавьте ключ или настройте свой сервер.", color = Muted)
 }
 
 @Composable
-private fun MapDetails(profile: Profile, route: Route, close: () -> Unit, save: (OrbitHints) -> Unit) {
+private fun Hop(label: String, ip: String, place: Place?) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 29.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(place?.flag ?: "○", Modifier.width(30.dp), color = Muted, fontSize = 17.sp)
+        Text(label, Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = Ink)
+        Text(ip.ifBlank { "Указать" }, fontFamily = FontFamily.Monospace, fontSize = 13.sp,
+            color = if (ip.isBlank()) Lime else Ink)
+    }
+}
+
+@Composable
+private fun MapDetails(profile: Profile, route: Route, clientIp: String, status: TunnelState,
+                       close: () -> Unit, save: (OrbitHints, String) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var ip by remember(clientIp) { mutableStateOf(clientIp) }
+    var measuring by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf(false) }
+    val validIp = ip.isBlank() || runCatching { validateServer(ip.trim()) }.isSuccess
     var exit by remember { mutableStateOf(profile.orbit.exit) }
     var relayPin by remember { mutableStateOf(profile.orbit.relayPin) }
     var exitPin by remember { mutableStateOf(profile.orbit.exitPin) }
@@ -184,11 +203,33 @@ private fun MapDetails(profile: Profile, route: Route, close: () -> Unit, save: 
     AlertDialog(onDismissRequest = close, title = { Text("Карта маршрута") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(ip, { ip = it.take(15); error = false }, enabled = !measuring,
+                    label = { Text("Мой IPv4 до VPN") }, isError = !validIp, singleLine = true)
+                if (ip == clientIp) route.client?.let { Text(it.name + "   " + it.label(), color = Muted) }
+                if (!status.active) {
+                    TextButton(onClick = {
+                        measuring = true
+                        error = false
+                        scope.launch {
+                            try {
+                                ip = ClientAddress.measure(context)
+                            } catch (_: Exception) {
+                                error = true
+                            } finally {
+                                measuring = false
+                            }
+                        }
+                    }, enabled = !measuring) { Text(if (measuring) "Проверка…" else "Определить через ipify.org") }
+                    if (error) Text("Нет ответа. Проверьте сеть или введите IPv4 вручную.", color = MaterialTheme.colorScheme.error)
+                }
+                Text(if (status.active) "Для автоопределения отключите VPN. Адрес телефона хранится только в памяти."
+                    else "Проверка доступна без VPN. Внешний IP увидит ipify.org. Адрес хранится только в памяти.",
+                    color = Muted, fontSize = 12.sp, lineHeight = 16.sp)
                 Text("Релей   ${profile.entry}:${profile.port}", fontWeight = FontWeight.Bold)
-                Text(route.relay?.label() ?: "Координаты неизвестны", color = Muted)
+                Text(route.relay?.let { it.name + "   " + it.label() } ?: "Координаты неизвестны", color = Muted)
                 OutlinedTextField(exit, { exit = it.take(15); exitPin = "" },
                     label = { Text("IPv4 выхода") }, isError = !valid, singleLine = true)
-                if (exit == profile.orbit.exit) route.exit?.let { Text(it.label(), color = Muted) }
+                if (exit == profile.orbit.exit) route.exit?.let { Text(it.name + "   " + it.label(), color = Muted) }
                 Text("Адрес нужен только для карты. Он не меняет VPN и не попадает в QR-код.")
                 TextButton(onClick = { manual = !manual }) { Text(if (manual) "Скрыть координаты" else "Уточнить координаты") }
                 if (manual) {
@@ -202,7 +243,7 @@ private fun MapDetails(profile: Profile, route: Route, close: () -> Unit, save: 
                     color = Muted, fontSize = 12.sp, lineHeight = 16.sp)
             }
         },
-        confirmButton = { TextButton({ save(OrbitHints(exit.trim(), relayPin.trim(), exitPin.trim())) },
-            enabled = valid && !bad(relayPin) && !bad(exitPin)) { Text("Сохранить") } },
+        confirmButton = { TextButton({ save(OrbitHints(exit.trim(), relayPin.trim(), exitPin.trim()), ip.trim()) },
+            enabled = !measuring && validIp && valid && !bad(relayPin) && !bad(exitPin)) { Text("Сохранить") } },
         dismissButton = { TextButton(close) { Text("Отмена") } })
 }

@@ -80,6 +80,7 @@ class TunnelService : VpnService() {
                 main.postDelayed(reconnect, 600)
                 lastCounters = null
                 smooth.fill(0.0)
+                ClientAddress.clear()
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) && paths.add(network)) {

@@ -102,7 +102,7 @@ class MainActivity : ComponentActivity() {
                 background = palette.background, surface = palette.raised,
                 onSurface = palette.text, onBackground = palette.text, outline = palette.outline
             )) {
-                CompositionLocalProvider(LocalPalette provides palette) { Home(model) }
+                CompositionLocalProvider(LocalPalette provides palette, LocalContentColor provides palette.text) { Home(model) }
             }
         }
     }
