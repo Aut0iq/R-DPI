@@ -44,9 +44,12 @@ enum class TunnelState(val label: String) {
     val active: Boolean get() = this == DIALING || this == UP || this == RETRY
 }
 
+data class TunnelMeter(val since: Long = 0, val rx: Double = 0.0, val tx: Double = 0.0)
+
 class TunnelService : VpnService() {
     companion object {
         val state = MutableStateFlow(TunnelState.OFF)
+        val traffic = MutableStateFlow(TunnelMeter())
         private const val CHANNEL = "tunnel"
         private const val NOTIFICATION = 41
         const val STOP = "app.rdpi.STOP"
@@ -176,6 +179,7 @@ class TunnelService : VpnService() {
             val sample = if (raw[i] > 0) raw[i] else 0.0
             smooth[i] = if (smooth[i] == 0.0) sample else smooth[i] * 0.5 + sample * 0.5
         }
+        traffic.value = traffic.value.copy(rx = smooth[0], tx = smooth[1])
         val peak = smooth.max()
         val div = if (peak >= 900_000) 1e6 else 1e3
         val unit = if (peak >= 900_000) "Мбит/с" else "Кбит/с"
@@ -222,6 +226,10 @@ class TunnelService : VpnService() {
         val source = Thread.currentThread()
         main.post {
             if (worker === source && !stopped && state.value != status) {
+                lastCounters = null
+                smooth.fill(0.0)
+                traffic.value = if (status == TunnelState.UP)
+                    TunnelMeter(android.os.SystemClock.elapsedRealtime()) else TunnelMeter()
                 state.value = status
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(status))
             }
@@ -418,6 +426,7 @@ class TunnelService : VpnService() {
 
     private fun shutdown() {
         stopped = true
+        traffic.value = TunnelMeter()
         main.removeCallbacks(reconnect)
         callback?.let { listener ->
             runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(listener) }

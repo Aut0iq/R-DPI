@@ -1,0 +1,18 @@
+Orbit map data and artwork
+
+IP Geolocation by DB-IP (https://db-ip.com/)
+DB-IP City Lite, 2026-12. Creative Commons Attribution 4.0 International
+https://db-ip.com/db/download/ip-to-city-lite
+https://creativecommons.org/licenses/by/4.0/
+Adapted by R-DPI. IPv4 only. Ranges merged by country and coordinates rounded
+to two decimal places. Data compressed into separately indexed blocks.
+Uncompressed vendor CSV SHA-1 34c215775b442c5e292d0fcf30444ba6aa3b9046
+
+Corrections for Moscow and Helsinki prefixes published by VDSka
+https://vdska.online/geofeed-mm.csv
+Snapshot 2026-12-24, SHA-256 f7e3e370c0353ec4d1e9ef387f5d62a6a0033af7b90ce54acc0c65786c693667
+IP locations represent approximate city centres, not physical equipment.
+
+Made with Natural Earth (public domain, https://www.naturalearthdata.com/).
+Land points sampled from world-atlas land-50m. See WORLD-ATLAS.txt.
+Icons adapted from Lucide 1.96.0. See LUCIDE.txt.

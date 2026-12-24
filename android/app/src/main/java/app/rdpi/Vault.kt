@@ -46,10 +46,17 @@ class Vault(context: Context) {
         return cipher(name, blob.copyOf(12)).doFinal(blob, 12, blob.size - 12)
     }
 
-    fun profile(): Profile? = read("profile")?.let { Profile.parse(it.decodeToString()) }
+    fun profile(): Profile? = read("profile")?.let {
+        val profile = Profile.parse(it.decodeToString())
+        // An unavailable map must never block VPN startup.
+        val hints = runCatching { read("orbit")?.let { bytes -> OrbitHints.decode(bytes) } }.getOrNull()
+        if (hints == null) profile else profile.mapped(hints)
+    }
 
     fun save(profile: Profile, deployment: String? = null) {
         val edit = prefs.edit().putString("profile", encrypt("profile", profile.link().toByteArray()))
+        if (profile.orbit == OrbitHints()) edit.remove("orbit")
+        else edit.putString("orbit", encrypt("orbit", profile.orbit.encode()))
         if (deployment != null) edit.remove("pending:$deployment")
         check(edit.commit())
     }

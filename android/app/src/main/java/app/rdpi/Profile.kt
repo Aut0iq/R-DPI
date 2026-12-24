@@ -22,7 +22,7 @@ fun validateServer(text: String) {
 
 class Profile(
     val entry: String, val port: Int, val address: String, val key: ByteArray,
-    val tcp: Boolean = false, val mask: String? = null
+    val tcp: Boolean = false, val mask: String? = null, val orbit: OrbitHints = OrbitHints()
 ) {
     val clientIp = ipv4(address)
 
@@ -35,7 +35,9 @@ class Profile(
         require((17..48).any { key[it] != 0.toByte() } && (49..80).any { key[it] != 0.toByte() })
     }
 
-    fun transport(value: Boolean) = Profile(entry, port, address, key, value, mask)
+    fun transport(value: Boolean) = Profile(entry, port, address, key, value, mask, orbit)
+
+    fun mapped(hints: OrbitHints) = Profile(entry, port, address, key, tcp, mask, hints)
 
     fun link(): String {
         val data = Base64.getUrlEncoder().withoutPadding().encodeToString(key)

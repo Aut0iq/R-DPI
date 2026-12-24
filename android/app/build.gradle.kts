@@ -23,8 +23,8 @@ android {
         applicationId = "app.rdpi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "0.4.13"
+        versionCode = 24
+        versionName = "0.4.14"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -35,6 +35,7 @@ android {
         buildConfig = true
     }
     sourceSets["main"].assets.srcDir(installerAssets)
+    androidResources.noCompress += "orbit"
     packaging.resources.excludes += "META-INF/versions/**"
 }
 

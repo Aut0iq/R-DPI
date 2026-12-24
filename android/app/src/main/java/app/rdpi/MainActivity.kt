@@ -14,21 +14,20 @@ import android.os.Bundle
 import android.os.PersistableBundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -37,13 +36,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -63,7 +58,7 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
 internal val Pine = Color(0xFF103B34)
-private val Lime = Color(0xFFD3F971)
+internal val Lime = Color(0xFFD3F971)
 
 internal class Palette(
     val background: Color, val text: Color, val muted: Color, val outline: Color,
@@ -71,19 +66,13 @@ internal class Palette(
     val primary: Color
 )
 
-private val LightPalette = Palette(
-    background = Color(0xFFF4F5EF), text = Pine, muted = Color(0xFF52635E), outline = Color(0xFF8C9D95),
-    segmentTrack = Color(0xFFE1E7DE), segmentActive = Color.White, messageBg = Color(0xFFE3EDDA),
-    raised = Color.White, primary = Pine
+private val OrbitPalette = Palette(
+    background = Color(0xFF0B211E), text = Color(0xFFF4FAF6), muted = Color(0xFFA3B8B2),
+    outline = Color(0xFF536F68), segmentTrack = Color(0xFF17332E), segmentActive = Color(0xFF305248),
+    messageBg = Color(0xFF203A34), raised = Color(0xFF17332E), primary = Lime
 )
 
-private val DarkPalette = Palette(
-    background = Color(0xFF101B17), text = Color(0xFFE3EDE8), muted = Color(0xFF7E968C), outline = Color(0xFF3D5249),
-    segmentTrack = Color(0xFF1B2924), segmentActive = Color(0xFF33483F), messageBg = Color(0xFF20362D),
-    raised = Color(0xFF1C2B26), primary = Color(0xFF2E7D64)
-)
-
-internal val LocalPalette = compositionLocalOf { LightPalette }
+internal val LocalPalette = compositionLocalOf { OrbitPalette }
 internal val Paper: Color @Composable get() = LocalPalette.current.background
 internal val Ink: Color @Composable get() = LocalPalette.current.text
 internal val Muted: Color @Composable get() = LocalPalette.current.muted
@@ -104,13 +93,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(SystemBarStyle.dark(0), SystemBarStyle.dark(0))
         setContent {
-            val dark = isSystemInDarkTheme()
-            val palette = if (dark) DarkPalette else LightPalette
-            val base = if (dark) darkColorScheme() else lightColorScheme()
+            val palette = OrbitPalette
+            val base = darkColorScheme()
             MaterialTheme(colorScheme = base.copy(
-                primary = palette.primary, onPrimary = Color.White,
+                primary = palette.primary, onPrimary = Pine,
                 background = palette.background, surface = palette.raised,
                 onSurface = palette.text, onBackground = palette.text, outline = palette.outline
             )) {
@@ -157,29 +145,34 @@ private fun Home(model: ClientModel) {
         if (model.tab == 1 || sensitive) activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         onDispose { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
-    Box(Modifier.fillMaxSize().background(Paper).safeDrawingPadding().imePadding(), contentAlignment = Alignment.TopCenter) {
+    fun navigate(tab: Int) {
+        if (busy) return
+        model.tab = tab
+        model.message = ""
+        sensitive = false
+    }
+    BackHandler(enabled = model.tab != 0 && !busy) { navigate(0) }
+    Column(
+        Modifier.fillMaxSize().background(Paper).safeDrawingPadding().imePadding(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
         Column(
-            Modifier.widthIn(max = 540.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(22.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            Modifier.widthIn(max = 510.dp).fillMaxWidth().weight(1f)
+                .verticalScroll(key(model.tab) { rememberScrollState() })
+                .padding(horizontal = 22.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Image(painterResource(R.drawable.ic_rdpi), null, Modifier.size(42.dp).clip(RoundedCornerShape(13.dp)))
-                Text("R-DPI", fontWeight = FontWeight.Black, fontSize = 29.sp, letterSpacing = (-1).sp, color = Ink)
-                Spacer(Modifier.weight(1f))
-                Text("VPN  /  " + BuildConfig.VERSION_NAME, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = Muted)
-            }
-            Segments(listOf("Подключиться", "Self-hosted"), model.tab, !busy) {
-                model.tab = it
-                sensitive = false
-                model.message = ""
-            }
             if (model.message.isNotEmpty()) {
                 Text(model.message, color = Ink, modifier = Modifier.fillMaxWidth()
                     .background(MessageBg, RoundedCornerShape(14.dp)).padding(14.dp))
             }
-            if (model.tab == 0) Connection(model, status) { sensitive = it }
-            else SetupForm(model, status.active)
+            when (model.tab) {
+                0 -> Connection(model, status) { sensitive = it }
+                1 -> SetupForm(model, status.active)
+                else -> Settings(model, status)
+            }
         }
+        OrbitNavigation(model.tab, !busy, ::navigate)
     }
     model.question?.let { question ->
         AlertDialog(
@@ -193,45 +186,6 @@ private fun Home(model: ClientModel) {
             confirmButton = { TextButton({ question.answer.complete(true) }) { Text("Отпечаток совпадает") } },
             dismissButton = { TextButton({ question.answer.complete(false) }) { Text("Отмена") } }
         )
-    }
-}
-
-@Composable
-private fun RouteCard(profile: Profile?, status: TunnelState) {
-    Column(
-        Modifier.fillMaxWidth().background(Pine, RoundedCornerShape(28.dp)).padding(22.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (status.active && status != TunnelState.UP)
-                CircularProgressIndicator(Modifier.size(15.dp), color = Lime, strokeWidth = 2.dp)
-            else Box(Modifier.size(10.dp).background(if (status == TunnelState.UP) Lime else Color(0xFFADC6BF), CircleShape))
-            Spacer(Modifier.width(10.dp))
-            Text(status.label, fontSize = 21.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
-        }
-        Text(profile?.let { "${it.entry}:${it.port}" } ?: "Добавьте ключ или настройте сервер",
-            color = Color(0xFFC0D7D0), fontSize = 14.sp)
-        Box(Modifier.fillMaxWidth().height(84.dp)) {
-            Canvas(Modifier.fillMaxSize()) {
-                val w = size.width
-                val h = size.height
-                val line = Path().apply {
-                    moveTo(18.dp.toPx(), h * .68f)
-                    cubicTo(w * .29f, h * .68f, w * .3f, h * .26f, w * .5f, h * .26f)
-                    cubicTo(w * .7f, h * .26f, w * .71f, h * .68f, w - 18.dp.toPx(), h * .68f)
-                }
-                drawPath(line, if (status == TunnelState.UP) Lime else Color(0xFF699287), style = Stroke(2.dp.toPx()))
-                drawCircle(Lime.copy(alpha = .14f), 22.dp.toPx(), Offset(w * .5f, h * .26f))
-            }
-            listOf("C", "R", "X").forEachIndexed { i, code ->
-                val at = listOf(Alignment.BottomStart, Alignment.TopCenter, Alignment.BottomEnd)[i]
-                Box(Modifier.align(at).padding(vertical = if (i == 1) 4.dp else 9.dp).size(36.dp)
-                    .background(if (i == 1) Lime else Color.White, CircleShape),
-                    contentAlignment = Alignment.Center) {
-                    Text(code, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = Pine)
-                }
-            }
-        }
     }
 }
 
@@ -277,7 +231,9 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
     }
     val importing = !status.active && (editing || saved == null)
     val candidate = remember(input) { runCatching { Profile.parse(input) }.getOrNull() }
-    RouteCard(if (importing) candidate else saved, status)
+    val profile = if (importing) candidate else saved
+    OrbitHeader(profile, !importing && saved != null, { showQr = true }) { model.tab = 2 }
+    OrbitRoute(profile, status, !importing, model)
     if (importing) {
         OutlinedTextField(
             value = input, onValueChange = {
@@ -302,7 +258,7 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
             Text("Сканировать QR-код")
         }
     }
-    Action(if (status.active) "Отключиться" else "Подключиться", !importing || candidate != null) {
+    OrbitAction(if (status.active) "Отключиться" else "Подключиться", !importing || candidate != null) {
         when {
             status.active -> context.startService(Intent(context, TunnelService::class.java).setAction(TunnelService.STOP))
             !importing -> connect()
@@ -310,7 +266,30 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
             candidate != null -> save(candidate)
         }
     }
-    if (!importing && saved != null) {
+    if (saved != null) {
+        if (!status.active) TextButton(onClick = {
+            input = ""
+            markSensitive(false)
+            editing = !editing
+            model.message = ""
+        }, modifier = Modifier.fillMaxWidth()) { Text(if (editing) "Отменить" else "Другой ключ") }
+        if (showQr) QrDialog(saved) { showQr = false }
+    }
+    replace?.let { profile ->
+        AlertDialog(onDismissRequest = { replace = null }, title = { Text("Заменить профиль?") },
+            text = { Text("Сохранённый ключ будет заменён ключом для ${profile.entry}.") },
+            confirmButton = { TextButton({ replace = null; save(profile) }) { Text("Заменить") } },
+            dismissButton = { TextButton({ replace = null }) { Text("Отмена") } })
+    }
+}
+
+@Composable
+private fun Settings(model: ClientModel, status: TunnelState) {
+    val context = LocalContext.current
+    val saved = model.profile
+    Text("Настройки", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+    Text("R-DPI " + BuildConfig.VERSION_NAME, color = Muted)
+    if (saved != null) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             val form = if (!saved.tcp) 0 else if (saved.mask == null) 1 else 2
             Segments(listOf("UDP", "TCP", "TCP·TLS"), form, !status.active) { choice ->
@@ -321,7 +300,7 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
                         else -> Profile(saved.entry, saved.port, saved.address, saved.key, true,
                             saved.mask ?: "invocation.ru")
                     }
-                    model.save(updated) {}
+                    model.save(updated.mapped(saved.orbit)) {}
                 }
             }
             Text(
@@ -334,17 +313,6 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
                 color = Muted, style = MaterialTheme.typography.bodyMedium
             )
         }
-    }
-    if (saved != null) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton({ showQr = true }) { Text("Ключ и QR-код") }
-            if (!status.active) TextButton({
-                input = ""
-                markSensitive(false)
-                editing = !editing
-            }) { Text(if (editing) "Отменить" else "Другой ключ") }
-        }
-        if (showQr) QrDialog(saved) { showQr = false }
     }
     var showApps by remember { mutableStateOf(false) }
     var excluded by remember { mutableStateOf(Vault(context).excluded()) }
@@ -380,12 +348,6 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
     }) { showSplit = false }
     Text("IPv4 и DNS идут через VPN. Один ключ рассчитан на одно активное устройство.",
         color = Muted, style = MaterialTheme.typography.bodyMedium)
-    replace?.let { profile ->
-        AlertDialog(onDismissRequest = { replace = null }, title = { Text("Заменить профиль?") },
-            text = { Text("Сохранённый ключ будет заменён ключом для ${profile.entry}.") },
-            confirmButton = { TextButton({ replace = null; save(profile) }) { Text("Заменить") } },
-            dismissButton = { TextButton({ replace = null }) { Text("Отмена") } })
-    }
 }
 
 @Composable
