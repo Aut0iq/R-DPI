@@ -16,12 +16,12 @@ keys: A,E                  keys: A,B                      keys: B,E
 
 **[Скачать подписанный APK](https://github.com/Aut0iq/R-DPI/releases/latest/download/R-DPI.apk)** · [Сервер Linux x86-64](https://github.com/Aut0iq/R-DPI/releases/latest/download/proto-linux-amd64) · [Все версии](https://github.com/Aut0iq/R-DPI/releases)
 
-В каталоге <code>dist</code> на ветке main лежат файлы [релиза 0.4.13](https://github.com/Aut0iq/R-DPI/releases/tag/v0.4.13). Для обновления телефона скачайте APK из раздела Releases. Исходный тег создаётся до сборки и подписи, поэтому каталог dist в архиве исходников тега может содержать предыдущие сборки.
+В каталоге <code>dist</code> на ветке main лежат файлы [релиза 0.4.14](https://github.com/Aut0iq/R-DPI/releases/tag/v0.4.14). Для обновления телефона скачайте APK из раздела Releases. Исходный тег создаётся до сборки и подписи, поэтому каталог dist в архиве исходников тега может содержать предыдущие сборки.
 
 | Файл | SHA-256 |
 | --- | --- |
-| R-DPI.apk | <code>449f64308916248fcb74d8e9074983de4fbc5bf9aad6a57c59c88f661f69e419</code> |
-| proto-linux-amd64 | <code>cef7a39831ef33159a3bbb95a393588f8b34b4cd4ce05de0d9f48dd4b3d28185</code> |
+| R-DPI.apk | <code>73d1db3559c11803c0b0f68a2c47da498f29d9c51036fceb3c963bda4fc3efea</code> |
+| proto-linux-amd64 | <code>67c446d0237318ea63693af19a99373c104bd35e523ba0d4efc1c29d4f26a683</code> |
 
 ## Требования New_Proto.md в 0.4.14
 
