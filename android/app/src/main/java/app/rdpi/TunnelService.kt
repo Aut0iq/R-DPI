@@ -80,7 +80,6 @@ class TunnelService : VpnService() {
                 main.postDelayed(reconnect, 600)
                 lastCounters = null
                 smooth.fill(0.0)
-                ClientAddress.clear()
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) && paths.add(network)) {
@@ -250,6 +249,7 @@ class TunnelService : VpnService() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "VPN", NotificationManager.IMPORTANCE_LOW)
         )
+        ClientAddress.starting(this)
         state.value = TunnelState.DIALING
         startForeground(NOTIFICATION, notification(TunnelState.DIALING))
         meterGen++
@@ -259,7 +259,8 @@ class TunnelService : VpnService() {
         watchNetworks()
         worker = thread(name = "rdpi-vpn", start = false) {
             try {
-                tunnel()
+                ClientAddress.beforeTunnel()
+                if (!stopped && worker === Thread.currentThread()) tunnel()
             } catch (_: InterruptedException) {
                 // Stopped while waiting to reconnect.
             } catch (_: Exception) {

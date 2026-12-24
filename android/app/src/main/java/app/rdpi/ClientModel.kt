@@ -23,6 +23,9 @@ class ClientModel(app: Application) : AndroidViewModel(app) {
     private val vault = Vault(app)
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var closed = false
+    // Owned by the Activity's retained ViewModel so rotation does not count as a new opening.
+    var newOpening = true
+    var externalDialog = false
     var tab by mutableIntStateOf(0)
     var profile by mutableStateOf<Profile?>(null)
         private set

@@ -113,8 +113,8 @@ internal fun OrbitRoute(profile: Profile?, status: TunnelState, editable: Boolea
     val clientIp by ClientAddress.value.collectAsStateWithLifecycle()
     val route by key(profile, clientIp) {
         produceState(Route()) {
-            if (profile != null) value = withContext(Dispatchers.IO) {
-                val hints = profile.orbit
+            value = withContext(Dispatchers.IO) {
+                val hints = profile?.orbit ?: OrbitHints()
                 val assets = context.assets
                 val db = runCatching {
                     OrbitDb(assets.open("orbit/cities.idx").use { it.readBytes() }) {
@@ -122,7 +122,7 @@ internal fun OrbitRoute(profile: Profile?, status: TunnelState, editable: Boolea
                     }
                 }.getOrNull()
                 fun point(ip: String, pin: String) = Place.parse(pin) ?: runCatching { db?.lookup(ip) }.getOrNull()
-                Route(point(profile.entry, hints.relayPin), point(hints.exit, hints.exitPin), point(clientIp, ""))
+                Route(point(profile?.entry.orEmpty(), hints.relayPin), point(hints.exit, hints.exitPin), point(clientIp, ""))
             }
         }
     }
@@ -167,7 +167,7 @@ internal fun OrbitRoute(profile: Profile?, status: TunnelState, editable: Boolea
         }
         if (showRoute) MapDetails(profile, route, clientIp, status, { showRoute = false }) { hints, ip ->
             fun finish() {
-                if (ip != clientIp) ClientAddress.observe(context, ip)
+                if (ip != clientIp) ClientAddress.remember(ip)
                 showRoute = false
             }
             if (hints == profile.orbit) finish() else model.save(profile.mapped(hints)) { finish() }
@@ -222,8 +222,8 @@ private fun MapDetails(profile: Profile, route: Route, clientIp: String, status:
                     }, enabled = !measuring) { Text(if (measuring) "Проверка…" else "Определить через ipify.org") }
                     if (error) Text("Нет ответа. Проверьте сеть или введите IPv4 вручную.", color = MaterialTheme.colorScheme.error)
                 }
-                Text(if (status.active) "Для автоопределения отключите VPN. Адрес телефона хранится только в памяти."
-                    else "Проверка доступна без VPN. Внешний IP увидит ipify.org. Адрес хранится только в памяти.",
+                Text(if (status.active) "Показан адрес до VPN. Переподключение его не меняет. Для обновления откройте приложение без VPN."
+                    else "При открытии без VPN ipify.org видит внешний IP. Адрес хранится в памяти и не меняется при переподключении.",
                     color = Muted, fontSize = 12.sp, lineHeight = 16.sp)
                 Text("Релей   ${profile.entry}:${profile.port}", fontWeight = FontWeight.Bold)
                 Text(route.relay?.let { it.name + "   " + it.label() } ?: "Координаты неизвестны", color = Muted)

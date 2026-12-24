@@ -4,24 +4,36 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
-import android.os.Handler
-import android.os.Looper
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import java.net.URL
+import java.util.concurrent.CountDownLatch
 import javax.net.ssl.HttpsURLConnection
+import kotlin.concurrent.thread
 
-/** A public IP is a point-in-time observation of a physical network, not part of a profile. */
+/** Shared by the UI and quick settings. The public IP stays in this process only. */
 internal object ClientAddress {
-    val value = MutableStateFlow("")
-    private var unregister: (() -> Unit)? = null
+    private val session = OpeningAddress()
+    val value = session.value
 
-    fun clear() {
-        value.value = ""
-        unregister?.invoke()
-        unregister = null
+    fun opened(context: Context) {
+        // An open during DIALING must not retire the tile's still-pending preflight.
+        if (!TunnelService.state.value.active) sample(context.applicationContext, session.open())
+    }
+
+    fun starting(context: Context) {
+        // A cold tile launch has no preceding Activity. A later tile tap is a reconnect.
+        session.firstTileStart()?.let { sample(context.applicationContext, it) }
+    }
+
+    fun beforeTunnel() = session.beforeTunnel()
+    fun remember(ip: String) = session.manual(ip)
+
+    private fun sample(context: Context, request: CountDownLatch) {
+        thread(name = "orbit-location", isDaemon = true) {
+            val ip = runCatching { fetch(context) { session.owns(request) } }.getOrNull()
+            session.complete(request, ip)
+        }
     }
 
     private fun physical(cm: ConnectivityManager, network: Network): Boolean {
@@ -31,40 +43,20 @@ internal object ClientAddress {
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    @Suppress("DEPRECATION")
-    fun observe(context: Context, ip: String) {
-        clear()
-        if (ip.isBlank()) return
-        val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java)
-        val paths = cm.allNetworks.filter { physical(cm, it) }.toSet()
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onLost(network: Network) {
-                if (network in paths) clear()
-            }
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                if (network !in paths && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) clear()
-            }
-        }
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
-        runCatching {
-            cm.registerNetworkCallback(request, callback, Handler(Looper.getMainLooper()))
-            unregister = { runCatching { cm.unregisterNetworkCallback(callback) }; Unit }
-            value.value = ip
-        }
+    suspend fun measure(context: Context): String = withContext(Dispatchers.IO) {
+        fetch(context) { !TunnelService.state.value.active }
     }
 
-    /** Explicit foreground request only. Never protect a socket, bind to a bypass or change VPN routes. */
-    suspend fun measure(context: Context): String = withContext(Dispatchers.IO) {
+    // Only the default physical route. No bypass sockets and no requests through the exit.
+    private fun fetch(context: Context, allowed: () -> Boolean): String {
         val cm = context.getSystemService(ConnectivityManager::class.java)
         val net = requireNotNull(cm.activeNetwork)
-        check(!TunnelService.state.value.active && physical(cm, net))
+        check(allowed() && physical(cm, net))
         val conn = URL("https://api.ipify.org/").openConnection() as HttpsURLConnection
-        try {
+        return try {
             conn.instanceFollowRedirects = false
-            conn.connectTimeout = 4000
-            conn.readTimeout = 4000
+            conn.connectTimeout = 2500
+            conn.readTimeout = 2500
             conn.useCaches = false
             check(conn.responseCode == 200)
             val ip = conn.inputStream.bufferedReader(Charsets.US_ASCII).use {
@@ -74,7 +66,7 @@ internal object ClientAddress {
                 String(buf, 0, count).trim()
             }
             validateServer(ip)
-            check(!TunnelService.state.value.active && net == cm.activeNetwork && physical(cm, net))
+            check(allowed() && net == cm.activeNetwork && physical(cm, net))
             ip
         } finally {
             conn.disconnect()

@@ -141,6 +141,26 @@ internal fun OrbitGlobe(route: Route, online: Boolean) {
                 drawCircle(Color.White, 2.3.dp.toPx(), a*(u*u) + bend*(2*u*t) + b*(t*t))
             }
         }
+        // The client is never projected through the back of the globe. When hidden,
+        // point toward it at the rim and keep the hidden route segment suppressed.
+        route.client?.let { client ->
+            if (visible[client] == null) {
+                val p = camera.project(pins.getValue(client))
+                val direction = Offset(p.x.toFloat(), p.y.toFloat())
+                val length = direction.getDistance()
+                val unit = if (length < .001f) Offset(0f, -1f) else direction * (1f / length)
+                val point = c + unit * r
+                val side = Offset(-unit.y, unit.x) * 5.dp.toPx()
+                val base = point - unit * 7.dp.toPx()
+                val tip = point + unit * 5.dp.toPx()
+                drawPath(Path().apply {
+                    moveTo(tip.x, tip.y)
+                    lineTo(base.x + side.x, base.y + side.y)
+                    lineTo(base.x - side.x, base.y - side.y)
+                    close()
+                }, Color.White)
+            }
+        }
         for ((place, pin) in visible) {
             val p = pin ?: continue
             var radius = 6.dp.toPx()

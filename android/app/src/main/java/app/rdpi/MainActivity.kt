@@ -91,6 +91,19 @@ class QrActivity : CaptureActivity() {
 class MainActivity : ComponentActivity() {
     private val model by viewModels<ClientModel>()
 
+    override fun onStart() {
+        super.onStart()
+        if (model.newOpening) {
+            model.newOpening = false
+            ClientAddress.opened(this)
+        }
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations && !model.externalDialog) model.newOpening = true
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(SystemBarStyle.dark(0), SystemBarStyle.dark(0))
@@ -199,18 +212,28 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
     var replace by remember { mutableStateOf<Profile?>(null) }
     val service = Intent(context, TunnelService::class.java)
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        model.externalDialog = false
         if (it.resultCode == Activity.RESULT_OK) context.startForegroundService(service)
         else model.message = "Android не разрешил запуск VPN."
     }
     fun prepare() {
         val intent = VpnService.prepare(context)
-        if (intent != null) permission.launch(intent) else context.startForegroundService(service)
+        if (intent != null) {
+            model.externalDialog = true
+            permission.launch(intent)
+        } else context.startForegroundService(service)
     }
-    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { prepare() }
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        model.externalDialog = false
+        prepare()
+    }
     fun connect() {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) notifications.launch(Manifest.permission.POST_NOTIFICATIONS) else prepare()
+        ) {
+            model.externalDialog = true
+            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else prepare()
     }
     fun save(candidate: Profile) {
         model.save(candidate) {
@@ -221,6 +244,7 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
         }
     }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        model.externalDialog = false
         result.contents?.let {
             if (runCatching { Profile.parse(it) }.isSuccess) {
                 input = it.trim()
@@ -250,6 +274,7 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
             } else null
         )
         OutlinedButton(onClick = {
+            model.externalDialog = true
             scanner.launch(ScanOptions().setCaptureActivity(QrActivity::class.java)
                 .setDesiredBarcodeFormats(ScanOptions.QR_CODE).setBeepEnabled(false)
                 .setBarcodeImageEnabled(false).setOrientationLocked(false)
