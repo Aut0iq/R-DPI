@@ -43,6 +43,31 @@ class OrbitTest {
         }
     }
 
+    @Test fun nearbyServersKeepAVisibleStraightSegmentDuringRotation() {
+        val r = Place("RU", 55.75, 37.62)
+        val x = Place("FI", 60.17, 24.94)
+        val route = Route(r, x, Place("RU", 43.1, 131.9))
+        val radius = 307f
+        for (angle in -28..28) {
+            val camera = Projection(route.centre.lat, route.centre.lon + angle)
+            val a = camera.project(r.vector())
+            val b = camera.project(x.vector())
+            val span = kotlin.math.hypot(a.x - b.x, a.y - b.y).toFloat() * radius
+            assertEquals(0f, controlLift(span, radius), 0f)
+            assertTrue(pinRadius(span, 16f) * 4f < span)
+        }
+    }
+
+    @Test fun longArcIsSmoothAndBounded() {
+        assertEquals(0f, controlLift(0f, 100f), 0f)
+        assertTrue(controlLift(100f, 100f) > 0f)
+        for (length in 1..200) {
+            val lift = controlLift(length.toFloat(), 100f)
+            assertTrue(lift >= 0f && lift <= 52.001f && lift <= length * .401f)
+        }
+        assertEquals(16f, pinRadius(Float.POSITIVE_INFINITY, 16f), 0f)
+    }
+
     @Test fun rotationAndDateline() {
         val eu = Place("FI", 60.17, 24.94)
         val v = Projection(eu.lat, eu.lon).project(eu.vector())

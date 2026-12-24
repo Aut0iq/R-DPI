@@ -127,18 +127,22 @@ internal fun OrbitGlobe(route: Route, online: Boolean) {
             val a = visible[leg.first] ?: continue
             val b = visible[leg.second] ?: continue
             val delta = b - a
-            val normal = Offset(delta.y, -delta.x) * (1f / delta.getDistance().coerceAtLeast(.1f))
-            val bend = (a + b) * .5f + normal * (if (normal.y > 0) -.66f * r else .66f * r)
+            val span = delta.getDistance()
+            if (span < 1f) continue
+            val normal = Offset(delta.y, -delta.x) * (1f / span)
+            // Project "up" onto the normal. No sudden flip when the endpoints cross in longitude.
+            val bend = (a + b) * .5f - normal * (normal.y * controlLift(span, r))
             val arc = Path().apply {
                 moveTo(a.x, a.y)
                 quadraticTo(bend.x, bend.y, b.x, b.y)
             }
-            drawPath(arc, tint.copy(alpha = .14f), style = Stroke(5.dp.toPx()))
-            drawPath(arc, tint, style = Stroke(1.5.dp.toPx()))
+            val width = min(1.5.dp.toPx(), span * .07f)
+            drawPath(arc, tint.copy(alpha = .12f), style = Stroke(width * 2.8f))
+            drawPath(arc, tint, style = Stroke(width))
             if (online && step.toInt() == i) {
                 val t = step - i
                 val u = 1f - t
-                drawCircle(Color.White, 2.3.dp.toPx(), a*(u*u) + bend*(2*u*t) + b*(t*t))
+                drawCircle(Color.White, min(2.3.dp.toPx(), span * .075f), a*(u*u) + bend*(2*u*t) + b*(t*t))
             }
         }
         // The client is never projected through the back of the globe. When hidden,
@@ -163,14 +167,15 @@ internal fun OrbitGlobe(route: Route, online: Boolean) {
         }
         for ((place, pin) in visible) {
             val p = pin ?: continue
-            var radius = 6.dp.toPx()
+            var nearest = Float.POSITIVE_INFINITY
             for ((other, value) in visible) {
                 if (other != place && value != null)
-                    radius = min(radius, (p - value).getDistance() * .35f).coerceAtLeast(2.dp.toPx())
+                    nearest = min(nearest, (p - value).getDistance())
             }
-            drawCircle(tint.copy(alpha = .17f), radius*2.15f, p)
+            val radius = pinRadius(nearest, 6.dp.toPx())
+            drawCircle(tint.copy(alpha = .14f), radius*2f, p)
             drawCircle(ocean, radius*1.35f, p)
-            drawCircle(tint, radius*1.35f, p, style = Stroke(1.dp.toPx()))
+            drawCircle(tint, radius*1.35f, p, style = Stroke(min(1.dp.toPx(), radius * .26f)))
             drawCircle(if (place == route.client) Color.White else tint, radius*.73f, p)
         }
     }

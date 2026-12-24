@@ -114,3 +114,13 @@ internal class OrbitDb(index: ByteArray, private val open: () -> InputStream) {
         return Place(code, lat, lon)
     }
 }
+
+/** Screen-space dimensions. The midpoint of a quadratic is lifted by half this amount. */
+internal fun controlLift(span: Float, radius: Float): Float {
+    if (radius <= 0f || span <= .22f * radius) return 0f
+    val t = ((span / radius - .22f) / .55f).coerceIn(0f, 1f)
+    return min(.40f * span, .52f * radius) * t * t * (3f - 2f * t)
+}
+
+internal fun pinRadius(nearest: Float, maxSize: Float): Float =
+    min(maxSize, nearest * .175f).coerceAtLeast(maxSize * .28f)
