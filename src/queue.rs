@@ -68,6 +68,12 @@ impl Queue {
         self.limit
     }
 
+    // Only batch after the ACK rate has raised the budget above its
+    // initial value. An unsupported TCP_INFO also has a large limit.
+    pub fn can_batch(&self) -> bool {
+        self.last.is_some() && self.limit > MAX / 2
+    }
+
     pub fn refresh(&mut self, fd: RawFd) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.sampled);
@@ -80,7 +86,7 @@ impl Queue {
         self.last = sample;
         let limit = match (old, sample) {
             (_, None) => MAX,
-            (Some(prev), Some(cur)) if elapsed <= Duration::from_secs(2) => {
+            (Some(prev), Some(cur)) => {
                 next_limit(self.limit, prev, cur, elapsed)
             }
             _ => MAX / 2,
@@ -102,6 +108,10 @@ fn next_limit(current: usize, prev: Stats, cur: Stats, elapsed: Duration) -> usi
     if congested {
         return MIN;
     }
+    // Do not average across idle gaps, but keep evidence of loss or high RTT.
+    if elapsed > Duration::from_secs(2) {
+        return MAX / 2;
+    }
     let bytes = cur.acked.saturating_sub(prev.acked);
     if bytes == 0 {
         return current;
@@ -111,7 +121,15 @@ fn next_limit(current: usize, prev: Stats, cur: Stats, elapsed: Duration) -> usi
     let budget_us = (base / 8).clamp(4_000, 25_000);
     let target = (u128::from(bytes) * u128::from(budget_us) / elapsed.as_micros())
         .clamp(MIN as u128, MAX as u128) as usize;
-    ((current + target) / 2).next_multiple_of(4096).min(MAX)
+    // Round the midpoint towards the target. Always rounding up would
+    // leave a slow connection stuck one step above the minimum.
+    let target = target.next_multiple_of(4096);
+    let half_step = current.abs_diff(target).div_ceil(2 * 4096) * 4096;
+    if current < target {
+        current + half_step
+    } else {
+        current - half_step
+    }
 }
 
 fn set_lowat(fd: RawFd, limit: usize) {
@@ -132,6 +150,37 @@ fn set_lowat(fd: RawFd, limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batching_requires_measured_capacity() {
+        let mut queue = Queue { sampled: Instant::now(), last: None, limit: MAX };
+        assert!(!queue.can_batch());
+        queue.last = Some(Stats::default());
+        assert!(queue.can_batch());
+        for limit in [MAX / 2, MIN] {
+            queue.limit = limit;
+            assert!(!queue.can_batch());
+        }
+    }
+
+    #[test]
+    fn slow_and_fast_paths_reach_both_bounds() {
+        let start = Stats { rtt_us: 100_000, ..Stats::default() };
+        let slow = Stats { acked: 32_000, ..start };
+        let fast = Stats { acked: 4_000_000, ..start };
+        let mut limit = MAX;
+        for _ in 0..5 {
+            limit = next_limit(limit, start, slow, SAMPLE);
+        }
+        assert_eq!(limit, MIN);
+        for _ in 0..5 {
+            limit = next_limit(limit, start, fast, SAMPLE);
+        }
+        assert_eq!(limit, MAX);
+        let gap = Duration::from_secs(3);
+        assert_eq!(next_limit(MAX, start, fast, gap), MAX / 2);
+        assert_eq!(next_limit(MAX, start, Stats { retrans: 1, ..slow }, gap), MIN);
+    }
+
     #[test]
     fn loss_and_delay_shrink_only_the_unsent_queue() {
         let s = Stats {

@@ -43,8 +43,14 @@ if [ "${NETEM-}" = hoster ]; then
         "
     done
 elif [ "${NETEM-}" ]; then
-    ip netns exec r tc qdisc add dev r1 root netem $NETEM
-    ip netns exec x tc qdisc add dev x0 root netem $NETEM
+    case "${LEG:-second}" in
+        first) legs="c:c0 r:r0" ;;
+        second) legs="r:r1 x:x0" ;;
+        *) echo "LEG must be first or second" >&2; exit 1 ;;
+    esac
+    for leg in $legs; do
+        ip netns exec "${leg%%:*}" tc qdisc add dev "${leg##*:}" root netem $NETEM
+    done
 fi
 
 for ns in c x; do
@@ -59,45 +65,136 @@ ip netns exec x nft -f "$(dirname "$0")/../linux/exit.nft"
 
 mode=${MODE-}
 ip netns exec x "$bin" x /run/keys/x.key 10.2.0.2:41002 proto0 10.77.0.2 $mode &
+exit_pid=$!
 ip netns exec r "$bin" r /run/keys/r.key 10.1.0.1:41001 10.2.0.2:41002 $mode &
+relay_pid=$!
+if [ "${OFFLINE_START-}" = 1 ]; then
+    ip -n c route add unreachable 10.1.0.1/32
+fi
 ip netns exec c "$bin" c /run/keys/c.key 10.1.0.1:41001 proto0 10.77.0.2 $mode &
-sleep 1
-
-ip netns exec testpeer python3 -u - <<'PY' &
-import socket
-listener = socket.socket()
-listener.bind(("198.51.100.2", 9001))
-listener.listen(1)
-listener.settimeout(15)
-conn, peer = listener.accept()
-with conn:
-    conn.settimeout(20)
-    total = 0
-    while block := conn.recv(65536):
-        total += len(block)
-    conn.sendall(total.to_bytes(8, "big"))
-    print("server received", total, flush=True)
+client=$!
+unset NODES
+if [ "${PIN-}" = 1 ]; then
+    export NODES="$client $relay_pid $exit_pid"
+    python3 - <<'PY'
+import os
+cpus = sorted(os.sched_getaffinity(0))
+if len(cpus) < 3:
+    raise SystemExit("PIN=1 needs at least three allowed CPUs")
+if len(cpus) >= 5:
+    cpus = cpus[::2]
+for pid, cpu in zip(os.environ["NODES"].split(), cpus):
+    os.sched_setaffinity(int(pid), {cpu})
+print("C/R/X CPUs", *cpus[:3])
 PY
+fi
+sleep 1
+if [ "${OFFLINE_START-}" = 1 ]; then
+    ip -n c route del unreachable 10.1.0.1/32
+    kill -0 "$client"
+fi
+if [ -n "${OUTAGE-}" ]; then
+    ip netns exec c ping -q -c 1 -W 5 198.51.100.2
+    # Drop both directions without link-down, RST or ICMP feedback.
+    ip netns exec r nft -f - <<'EOF'
+table inet outage {
+    chain input { type filter hook input priority 0; iifname "r0" drop; }
+    chain output { type filter hook output priority 0; oifname "r0" drop; }
+}
+EOF
+    ip netns exec c ping -c 1 -W 1 198.51.100.2 >/dev/null &
+    sleep "$OUTAGE"
+    ip netns exec r nft delete table inet outage
+    ip netns exec c python3 - <<'PY'
+import subprocess
+import time
+start = time.monotonic()
+while time.monotonic() - start < 90:
+    if subprocess.call(["ping", "-q", "-c", "1", "-W", "1", "198.51.100.2"],
+                       stdout=subprocess.DEVNULL) == 0:
+        print(f"Recovered after {time.monotonic() - start:.2f}s")
+        break
+else:
+    raise SystemExit("Tunnel did not recover")
+PY
+fi
+
+# One transfer per isolated run. The receiving end checks the payload and
+# acknowledges the last byte, so buffering the upload locally cannot win.
+cat >/run/transfer.py <<'PY'
+import os
+import socket
+import sys
+import time
+
+def counters():
+    result = []
+    for pid in os.environ.get("NODES", "").split():
+        with open(f"/proc/{pid}/stat") as f:
+            ticks = sum(map(int, f.read().split()[13:15]))
+        with open(f"/proc/{pid}/net/snmp") as f:
+            names, values = (line.split() for line in f if line.startswith("Tcp:"))
+        result.append((ticks, int(values[names.index("RetransSegs")])))
+    return result
+
+server = sys.argv[1] == "server"
+download = os.environ.get("DIRECTION", "up") == "down"
+peer = ("198.51.100.2", 9001)
+chunk = bytes(range(256)) * 256
+total = int(os.environ.get("SIZE", "20")) * 1024 * 1024
+assert total > 0
+if server:
+    listener = socket.socket()
+    listener.bind(peer)
+    listener.listen(1)
+    listener.settimeout(15)
+    conn, _ = listener.accept()
+else:
+    before = counters()
+    start = time.monotonic()
+    conn = socket.create_connection(peer, timeout=10)
+with conn:
+    conn.settimeout(120)
+    if download == server:
+        for _ in range(total // len(chunk)):
+            conn.sendall(chunk)
+        conn.shutdown(socket.SHUT_WR)
+        assert conn.recv(1) == b"1"
+    else:
+        with conn.makefile("rb") as stream:
+            for _ in range(total // len(chunk)):
+                assert stream.read(len(chunk)) == chunk
+            assert stream.read(1) == b""
+        conn.sendall(b"1")
+if not server:
+    elapsed = time.monotonic() - start
+    print(f"TCP throughput: {total / elapsed / 1048576:.1f} MiB/s in {elapsed:.2f}s "
+          f"({total * 8 / elapsed / 1e6:.2f} Mbit/s)")
+    for node, (ticks, retrans), (t0, r0) in zip("CRX", counters(), before):
+        cpu = (ticks - t0) * 100 / os.sysconf("SC_CLK_TCK") / elapsed
+        print(f"{node} CPU {cpu:.1f}% namespace RetransSegs {retrans - r0}")
+PY
+ip netns exec testpeer python3 /run/transfer.py server &
 target=$!
 sleep 2
-ip netns exec c python3 - <<'PY'
-import socket
-import time
-import os
-chunk = bytes(65536)
-total = int(os.environ.get("SIZE", "20")) * 1024 * 1024
-start = time.monotonic()
-with socket.create_connection(("198.51.100.2", 9001), timeout=10) as conn:
-    sent = 0
-    while sent < total:
-        conn.sendall(chunk)
-        sent += len(chunk)
-    conn.shutdown(socket.SHUT_WR)
-    # The kernel can still hold several MiB at 800 kbit/s.
-    conn.settimeout(120)
-    assert int.from_bytes(conn.makefile("rb").read(8), "big") == total
-elapsed = time.monotonic() - start
-print(f"TCP throughput: {total / elapsed / 1048576:.1f} MiB/s in {elapsed:.1f}s")
+if [ "${PING-}" = 1 ]; then
+    ip netns exec c env LC_ALL=C ping -i 0.1 -W 2 198.51.100.2 >/run/ping &
+    probe=$!
+fi
+ip netns exec c python3 /run/transfer.py client
+if [ "${PING-}" = 1 ]; then
+    kill -INT "$probe"
+    wait "$probe" || true
+    python3 - <<'PY'
+import math
+import re
+data = open("/run/ping").read()
+rtt = sorted(map(float, re.findall(r"time[=<]([0-9.]+)", data)))
+if not rtt:
+    raise SystemExit("No RTT samples during transfer")
+print("RTT replies", len(rtt), "p50/p95/p99 ms",
+      *(rtt[math.ceil(q * len(rtt)) - 1] for q in (.5, .95, .99)))
 PY
+fi
 wait "$target"
 echo "SPEED-PASS"

@@ -39,6 +39,18 @@ fn interrupted(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Interrupted
 }
 
+// A record in a ring buffer spans at most two contiguous slices. Copy the
+// slices in bulk and advance the head once, without walking a Drain bytewise.
+fn take_bytes(input: &mut VecDeque<u8>, count: usize, mut append: impl FnMut(&[u8])) {
+    let (a, b) = input.as_slices();
+    let first = a.len().min(count);
+    append(&a[..first]);
+    if first < count {
+        append(&b[..count - first]);
+    }
+    drop(input.drain(..count));
+}
+
 impl Pipe {
     pub fn shaped(stream: TcpStream, shape: Shape) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
@@ -128,12 +140,31 @@ impl Pipe {
         self.stream
     }
 
+    // Bound a stalled established TCP leg without sending extra probes.
+    // Leave pre-authentication, cover sockets and OS defaults alone.
+    pub(crate) fn bound_stall(&self) {
+        let timeout_ms = 20_000i32;
+        unsafe {
+            libc::setsockopt(
+                self.fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&timeout_ms as *const i32).cast(),
+                std::mem::size_of_val(&timeout_ms) as _,
+            );
+        }
+    }
+
     pub fn writable(&self) -> bool {
         !self.output.is_empty()
     }
 
     pub fn can_queue(&self) -> bool {
         self.output.len() < self.queue.limit()
+    }
+
+    pub(crate) fn tun_budget(&self) -> usize {
+        if self.queue.can_batch() { 4 } else { 1 }
     }
 
     pub fn read_budget(&self) -> usize {
@@ -237,7 +268,8 @@ impl Pipe {
                 break;
             }
             drop(self.input.drain(..2));
-            let frame: Vec<u8> = self.input.drain(..len).collect();
+            let mut frame = Vec::with_capacity(len);
+            take_bytes(&mut self.input, len, |part| frame.extend_from_slice(part));
             out.push(frame);
         }
         Ok(())
@@ -264,7 +296,7 @@ impl Pipe {
                 return Ok(());
             }
             drop(self.raw.drain(..5));
-            self.input.extend(self.raw.drain(..len));
+            take_bytes(&mut self.raw, len, |part| self.input.extend(part));
         }
     }
 }
@@ -291,6 +323,20 @@ mod tests {
         let mut out = Vec::new();
         b.receive(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn wrapped_record_preserves_the_next_header() {
+        let mut ring = VecDeque::with_capacity(8);
+        let capacity = ring.capacity();
+        ring.resize(capacity - 1, 0);
+        drop(ring.drain(..capacity - 2));
+        ring.extend([1, 2, 3, 0, 7]);
+        assert!(!ring.as_slices().1.is_empty());
+        let mut data = Vec::new();
+        take_bytes(&mut ring, 4, |part| data.extend_from_slice(part));
+        assert_eq!(data, [0, 1, 2, 3]);
+        assert_eq!(ring, [0, 7]);
     }
 
     #[test]

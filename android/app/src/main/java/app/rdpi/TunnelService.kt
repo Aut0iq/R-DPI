@@ -57,12 +57,12 @@ class TunnelService : VpnService() {
 
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var worker: Thread? = null
-    private val cancel = AtomicReference<ParcelFileDescriptor?>()
+    private val cancel = AtomicReference<TunnelAttempt?>()
     private var callback: ConnectivityManager.NetworkCallback? = null
+    private var pendingReconnect: TunnelAttempt? = null
     private val reconnect = Runnable {
-        // Closing the write end wakes both connect() and the native poll loop.
-        // Leave the TUN in place so traffic cannot escape during a handover.
-        if (!stopped) cancel.getAndSet(null)?.close()
+        if (!stopped) pendingReconnect?.close()
+        pendingReconnect = null
     }
 
     private fun watchNetworks() {
@@ -72,23 +72,21 @@ class TunnelService : VpnService() {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         val listener = object : ConnectivityManager.NetworkCallback() {
-            private val paths = mutableSetOf<Network>()
-            private var initialized = false
+            private val paths = ValidatedPaths<Network>()
             private fun changed() {
                 if (callback !== this) return
                 main.removeCallbacks(reconnect)
-                main.postDelayed(reconnect, 600)
+                pendingReconnect = cancel.get()
+                if (pendingReconnect != null) main.postDelayed(reconnect, 600)
                 lastCounters = null
                 smooth.fill(0.0)
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) && paths.add(network)) {
-                    if (initialized) changed()
-                    initialized = true
-                }
+                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (paths.update(network, validated)) changed()
             }
             override fun onLost(network: Network) {
-                if (paths.remove(network)) changed()
+                if (paths.update(network, false)) changed()
             }
         }
         try {
@@ -349,38 +347,34 @@ class TunnelService : VpnService() {
         requireNotNull(tun).use { device ->
             while (!stopped && current === worker) {
                 val (reader, writer) = ParcelFileDescriptor.createPipe()
-                if (!cancel.compareAndSet(null, writer) || stopped || current !== worker) {
-                    cancel.compareAndSet(writer, null)
-                    writer.close()
-                    reader.close()
-                    return
-                }
-                val stopFd = reader.fd
-                val result = try {
-                    if (tcpMode) {
-                        dialTcp(profile, reader).use { transport ->
-                            native.run(device.fd, transport.fd, stopFd, clientIp, profile.key, 1, profile.mask ?: "")
-                        }
-                    } else {
-                        DatagramSocket(0).use { socket ->
-                            check(protect(socket)) { "Cannot protect VPN transport" }
-                            socket.connect(InetSocketAddress(profile.entry, profile.port))
-                            ParcelFileDescriptor.fromDatagramSocket(socket).use { udp ->
-                                native.run(device.fd, udp.fd, stopFd, clientIp, profile.key, 0, "")
+                val attempt = TunnelAttempt { writer.close() }
+                try {
+                    if (!cancel.compareAndSet(null, attempt) || stopped || current !== worker) return
+                    val stopFd = reader.fd
+                    val result = try {
+                        if (tcpMode) {
+                            dialTcp(profile, reader).use { transport ->
+                                native.run(device.fd, transport.fd, stopFd, clientIp, profile.key, 1, profile.mask ?: "")
+                            }
+                        } else {
+                            DatagramSocket(0).use { socket ->
+                                check(protect(socket)) { "Cannot protect VPN transport" }
+                                socket.connect(InetSocketAddress(profile.entry, profile.port))
+                                ParcelFileDescriptor.fromDatagramSocket(socket).use { udp ->
+                                    native.run(device.fd, udp.fd, stopFd, clientIp, profile.key, 0, "")
+                                }
                             }
                         }
-                    }
-                } catch (_: IOException) { 3 }
-                catch (_: ErrnoException) { 3 }
-                finally {
-                    cancel.compareAndSet(writer, null)
-                    writer.close()
-                    reader.close()
+                    } catch (_: IOException) { 3 }
+                    catch (_: ErrnoException) { 3 }
+                    if (stopped || current !== worker) return
+                    check(result >= 0)
+                    update(TunnelState.RETRY)
+                    if (result != 0) attempt.awaitRetry()
+                } finally {
+                    cancel.compareAndSet(attempt, null)
+                    reader.use { attempt.close() }
                 }
-                if (stopped || current !== worker) return
-                check(result >= 0)
-                update(TunnelState.RETRY)
-                if (result != 0) Thread.sleep(1800)
             }
         }
     }
@@ -430,6 +424,7 @@ class TunnelService : VpnService() {
         stopped = true
         traffic.value = TunnelMeter()
         main.removeCallbacks(reconnect)
+        pendingReconnect = null
         callback?.let { listener ->
             runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(listener) }
         }

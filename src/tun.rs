@@ -23,6 +23,7 @@ pub static TUN_FD_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 pub struct Tun {
     file: File,
+    pub(crate) nonblocking: bool,
     pub(crate) mtu: usize,
     client: Ipv4Addr,
     client6: Ipv6Addr,
@@ -35,12 +36,23 @@ pub fn tunnel_v6(client: Ipv4Addr) -> Ipv6Addr {
     Ipv6Addr::new(0xfd77, 0x0009, 0, 0, 0, 0, (bits >> 16) as u16, bits as u16)
 }
 
+fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 impl Tun {
     pub fn attached(file: File, client: Ipv4Addr) -> io::Result<Self> {
         if !client.is_private() {
             return Err(io::Error::other("expected a private client IPv4"));
         }
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
         Ok(Self {
+            nonblocking: flags >= 0 && flags & libc::O_NONBLOCK != 0,
             file,
             mtu: 1280, // Android VpnService
             client,
@@ -101,7 +113,7 @@ impl Tun {
 
     pub fn read(&self, from_client: bool) -> io::Result<Option<Vec<u8>>> {
         let mut packet = [0u8; MTU + 1];
-        let n = match (&self.file).read(&mut packet) {
+        let n = match retry_interrupted(|| (&self.file).read(&mut packet)) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(e) => return Err(e),
@@ -118,7 +130,7 @@ impl Tun {
         if !allowed(packet, self.client, self.client6, from_client) {
             return Ok(false);
         }
-        match (&self.file).write(packet) {
+        match retry_interrupted(|| (&self.file).write(packet)) {
             Ok(n) => {
                 TUN_FD_WRITTEN.fetch_add(n as u64, Ordering::Relaxed);
                 Ok(n == packet.len())
@@ -341,6 +353,21 @@ fn allowed(packet: &[u8], client: Ipv4Addr, client6: Ipv6Addr, from_client: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_tun_io_retries_without_spinning_on_would_block() {
+        let mut calls = 0;
+        let result = retry_interrupted::<()>(|| {
+            calls += 1;
+            match calls {
+                1 => Err(io::ErrorKind::Interrupted.into()),
+                2 => Err(io::ErrorKind::WouldBlock.into()),
+                _ => panic!("would block must return to poll"),
+            }
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn clamps_both_syn_directions_and_preserves_checksum() {

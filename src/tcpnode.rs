@@ -109,6 +109,29 @@ impl End {
         Ok(ok)
     }
 
+    // A single poll can service several packets already waiting in TUN.
+    // Never wait to fill the batch or take another packet after backpressure.
+    fn forward_tun(
+        &mut self,
+        tun: &Tun,
+        client: bool,
+        budget: usize,
+        pipe: &mut Pipe,
+    ) -> io::Result<()> {
+        let budget = if tun.nonblocking { budget } else { 1 };
+        for _ in 0..budget {
+            let now = Instant::now();
+            if !pipe.can_queue() || !self.flow.can_read(now) {
+                break;
+            }
+            let Some(ip) = tun.read(client)? else { break };
+            if let Some(inner) = self.flow.ip(ip, now) {
+                self.send_inner(pipe, &inner);
+            }
+        }
+        Ok(())
+    }
+
     fn send_inner(&mut self, pipe: &mut Pipe, inner: &[u8]) {
         seal(pipe, &mut self.front, inner);
     }
@@ -248,6 +271,7 @@ impl StreamClient {
             }
             if end.flow.ready {
                 if let Some(f) = notify.take() {
+                    pipe.bound_stall();
                     f();
                 }
             }
@@ -271,18 +295,21 @@ impl StreamClient {
                     end.inbound(tun, true, &frame)?;
                 }
             }
-            if fds[1].revents != 0 {
-                if let Some(ip) = tun.read(true)? {
-                    let now = Instant::now();
-                    if end.flow.can_read(now) {
-                        if let Some(inner) = end.flow.ip(ip, now) {
-                            end.send_inner(&mut pipe, &inner);
-                        }
-                    }
-                }
+            if fds[1].revents & libc::POLLIN != 0 {
+                end.forward_tun(tun, true, pipe.tun_budget(), &mut pipe)?;
             }
         }
     }
+}
+
+fn retry_connection(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        kind,
+        TimedOut | ConnectionAborted | ConnectionReset | ConnectionRefused | UnexpectedEof
+            | NetworkDown | NetworkUnreachable | HostUnreachable | BrokenPipe | NotConnected
+            | Interrupted
+    )
 }
 
 pub fn client(remote: SocketAddr, tun: Tun, keys: Keys, cfg: TcpCfg) -> io::Result<()> {
@@ -295,15 +322,7 @@ pub fn client(remote: SocketAddr, tun: Tun, keys: Keys, cfg: TcpCfg) -> io::Resu
                 })
             });
         if let Err(e) = result {
-            if e.kind() != io::ErrorKind::TimedOut
-                && !matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::UnexpectedEof
-                )
-            {
+            if !retry_connection(e.kind()) {
                 return Err(e);
             }
         }
@@ -342,7 +361,11 @@ fn accept_fresh(listener: &TcpListener, fresh: &mut Fresh, cfg: &TcpCfg) -> io::
                 *fresh = Some((pipe, Instant::now()));
             }
         }
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        // A peer can disappear between poll and accept. Keep the active link.
+        Err(e) if matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+        ) => {}
         Err(e) => return Err(e),
     }
     Ok(())
@@ -581,6 +604,8 @@ pub fn relay(bind: SocketAddr, exit: SocketAddr, keys: Keys, cfg: TcpCfg) -> io:
         if readable(fds[4].revents) {
             if let Some(done) = pending.take() {
                 if let Ok(Some(link)) = done.worker.join() {
+                    link.client.bound_stall();
+                    link.exit.bound_stall();
                     active = Some(link);
                     eprintln!("session established (tcp)");
                 }
@@ -632,14 +657,10 @@ impl XLink {
                 self.end.inbound(tun, false, &frame)?;
             }
         }
-        let now = Instant::now();
-        if tun_readable && self.conn.can_queue() && self.end.flow.can_read(now) {
-            if let Some(ip) = tun.read(false)? {
-                if let Some(inner) = self.end.flow.ip(ip, now) {
-                    self.end.send_inner(&mut self.conn, &inner);
-                }
-            }
+        if tun_readable {
+            self.end.forward_tun(tun, false, self.conn.tun_budget(), &mut self.conn)?;
         }
+        let now = Instant::now();
         if let Some(msg) = self.end.flow.tick(now) {
             self.end.send_inner(&mut self.conn, &msg);
         }
@@ -701,6 +722,7 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys, cfg: TcpCfg) -> io::Result<(
             if link.pump(&tun, fds[4].revents, false).is_err() {
                 pending = None;
             } else if link.end.flow.ready {
+                link.conn.bound_stall();
                 active = pending.take();
                 eprintln!("session established (tcp)");
             }
@@ -743,6 +765,50 @@ pub fn exit(bind: SocketAddr, tun: Tun, keys: Keys, cfg: TcpCfg) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn temporary_route_failure_retries_but_configuration_errors_stop() {
+        for code in [libc::ENETUNREACH, libc::EHOSTUNREACH, libc::EPIPE, libc::ENETDOWN] {
+            assert!(retry_connection(io::Error::from_raw_os_error(code).kind()));
+        }
+        assert!(!retry_connection(io::ErrorKind::InvalidInput));
+        assert!(!retry_connection(io::ErrorKind::PermissionDenied));
+    }
+
+    #[test]
+    fn tun_batch_stops_at_backpressure_and_preserves_packet_order() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixDatagram;
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let tun = Tun::attached(OwnedFd::from(reader).into(), "10.77.0.2".parse().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _peer = listener.accept().unwrap();
+        let mut pipe = Pipe::shaped(socket, Shape::Raw).unwrap();
+        let root = hkdf::Hkdf::<Sha256>::from_prk(&[7; 32]).unwrap();
+        let front = Channel::new(&root, b"front", &[9; 32], true, false, 0, 0);
+        let (back, _) = crate::wire::test_endpoints();
+        let mut end = End::new(front, back, true);
+        let mut packet = [0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 77, 0, 2, 8, 8, 8, 8];
+        for id in 1..=6 {
+            packet[5] = id;
+            writer.send(&packet).unwrap();
+        }
+        end.forward_tun(&tun, true, 4, &mut pipe).unwrap();
+        assert!(!pipe.writable());
+        end.flow.ready = true;
+        end.forward_tun(&tun, true, pipe.tun_budget(), &mut pipe).unwrap();
+        assert_eq!(end.front.next_pn(), 1);
+        end.forward_tun(&tun, true, 4, &mut pipe).unwrap();
+        assert_eq!(end.front.next_pn(), 5);
+        while pipe.can_queue() {
+            pipe.queue(&packet);
+        }
+        end.forward_tun(&tun, true, 4, &mut pipe).unwrap();
+        assert_eq!(tun.read(true).unwrap().unwrap()[5], 6);
+        assert!(tun.read(true).unwrap().is_none());
+    }
+
     #[test]
     fn first_records_remain_unique_for_the_entire_clock_window() {
         let start = Instant::now();
