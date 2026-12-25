@@ -1,0 +1,21 @@
+[Unit]
+Description=R-DPI optional HTB and FQ-CoDel download queue on the TCP exit
+Requires=rdpi-net.service
+After=rdpi-net.service
+PartOf=rdpi-net.service
+Before=rdpi-x-tcp.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=/etc/rdpi-fq.conf
+ExecStart=/bin/sh /usr/local/lib/rdpi-fq.sh start rdpi1 ${DOWNLINK_KBIT}
+ExecStop=/bin/sh /usr/local/lib/rdpi-fq.sh stop rdpi1
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=rdpi-x-tcp.service

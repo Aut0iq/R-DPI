@@ -49,13 +49,17 @@ elif [ "${NETEM-}" ]; then
         *) echo "LEG must be first or second" >&2; exit 1 ;;
     esac
     for leg in $legs; do
+        if [ "${SEGMENT-}" = 1 ]; then
+            # Keep veth from handing whole trains of TCP segments to netem.
+            ip -n "${leg%%:*}" link set dev "${leg##*:}" gso_max_size 1500
+        fi
         ip netns exec "${leg%%:*}" tc qdisc add dev "${leg##*:}" root netem $NETEM
     done
 fi
 
 for ns in c x; do
     ip -n "$ns" tuntap add dev proto0 mode tun
-    ip -n "$ns" link set dev proto0 mtu 1358 up
+    ip -n "$ns" link set dev proto0 mtu "${TUN_MTU:-1358}" up
 done
 ip -n c addr add 10.77.0.2/30 dev proto0
 ip -n x addr add 10.77.0.1/30 dev proto0
@@ -64,6 +68,19 @@ ip netns exec x sysctl -qw net.ipv4.ip_forward=1
 ip netns exec x nft -f "$(dirname "$0")/../linux/exit.nft"
 
 mode=${MODE-}
+case "${DIRECTION:-up}" in
+    up) sender=c ;;
+    down) sender=x ;;
+    *) echo "DIRECTION must be up or down" >&2; exit 1 ;;
+esac
+if [ -n "${FQ_KBIT-}" ]; then
+    case " $mode " in
+        *" --tcp "*) ;;
+        *) echo "FQ_KBIT is for TCP mode only" >&2; exit 1 ;;
+    esac
+    fq=$(dirname "$0")/../linux/rdpi-fq.sh
+    ip netns exec "$sender" sh "$fq" start proto0 "$FQ_KBIT"
+fi
 ip netns exec x "$bin" x /run/keys/x.key 10.2.0.2:41002 proto0 10.77.0.2 $mode &
 exit_pid=$!
 ip netns exec r "$bin" r /run/keys/r.key 10.1.0.1:41001 10.2.0.2:41002 $mode &
@@ -127,6 +144,11 @@ import socket
 import sys
 import time
 
+def tun_packets():
+    with open("/proc/net/dev") as f:
+        fields = next(line for line in f if line.strip().startswith("proto0:")).split()
+    return int(fields[2]), int(fields[10])
+
 def counters():
     result = []
     for pid in os.environ.get("NODES", "").split():
@@ -151,8 +173,10 @@ if server:
     conn, _ = listener.accept()
 else:
     before = counters()
+    packets = tun_packets()
     start = time.monotonic()
     conn = socket.create_connection(peer, timeout=10)
+    connected = time.monotonic()
 with conn:
     conn.settimeout(120)
     if download == server:
@@ -168,6 +192,9 @@ with conn:
         conn.sendall(b"1")
 if not server:
     elapsed = time.monotonic() - start
+    rx, tx = (n - old for n, old in zip(tun_packets(), packets))
+    print(f"TCP connect {(connected - start) * 1000:.1f} ms, client TUN RX/TX "
+          f"{rx / elapsed:.0f}/{tx / elapsed:.0f} packets/s")
     print(f"TCP throughput: {total / elapsed / 1048576:.1f} MiB/s in {elapsed:.2f}s "
           f"({total * 8 / elapsed / 1e6:.2f} Mbit/s)")
     for node, (ticks, retrans), (t0, r0) in zip("CRX", counters(), before):
@@ -197,4 +224,8 @@ print("RTT replies", len(rtt), "p50/p95/p99 ms",
 PY
 fi
 wait "$target"
+if [ -n "${FQ_KBIT-}" ]; then
+    ip netns exec "$sender" tc -s qdisc show dev proto0
+    ip netns exec "$sender" sh "$fq" stop proto0
+fi
 echo "SPEED-PASS"
