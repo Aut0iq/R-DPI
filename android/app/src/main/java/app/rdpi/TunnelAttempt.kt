@@ -9,7 +9,34 @@ import java.util.concurrent.TimeUnit
 internal class TunnelAttempt(private val closeWriter: () -> Unit) : Closeable {
     private val cancelled = CountDownLatch(1)
 
-    fun awaitRetry() = cancelled.await(1800, TimeUnit.MILLISECONDS)
+    // READY and the return from native.run happen on the same worker.
+    private var readyAt: Long? = null
+    @Volatile private var waiting = false
+
+    fun markReady(elapsedMs: Long) {
+        readyAt = elapsedMs
+    }
+
+    fun retryDelayMs(elapsedMs: Long): Long {
+        val since = readyAt ?: return 1800
+        // A new attempt starts with no credit for a previous stable session.
+        return if (elapsedMs - since >= 10_000) 250 else 1800
+    }
+
+    fun awaitRetry(elapsedMs: Long): Boolean {
+        waiting = true
+        return try {
+            cancelled.await(retryDelayMs(elapsedMs), TimeUnit.MILLISECONDS)
+        } finally {
+            waiting = false
+        }
+    }
+
+    fun wakeIfWaiting(): Boolean {
+        if (!waiting) return false
+        close()
+        return true
+    }
 
     @Synchronized override fun close() {
         if (cancelled.count == 0L) return
@@ -21,17 +48,37 @@ internal class TunnelAttempt(private val closeWriter: () -> Unit) : Closeable {
     }
 }
 
-// Accessed only from the main handler. The first valid path is the initial
-// snapshot. Revalidation can occur without an intervening onLost callback.
+// Main handler only. Each 600 ms window belongs to one attempt. Compare
+// the resulting set to its initial snapshot instead of counting callbacks.
 internal class ValidatedPaths<T> {
     private val paths = mutableSetOf<T>()
     private var initialized = false
+    private var pending: TunnelAttempt? = null
+    private var initial = emptySet<T>()
+    private var lostOriginal = false
 
-    fun update(path: T, validated: Boolean): Boolean {
-        if (!validated) return paths.remove(path)
-        if (!paths.add(path)) return false
-        val changed = initialized
+    // True requests a new timer. Duplicate updates never extend a window.
+    fun update(path: T, validated: Boolean, attempt: TunnelAttempt?, lost: Boolean = false): Boolean {
+        if (lost && pending === attempt && path in initial) lostOriginal = true
+        if ((path in paths) == validated) return false
+        val start = initialized && attempt != null && pending !== attempt
+        val before = if (start) paths.toSet() else emptySet()
+        if (validated) paths.add(path) else paths.remove(path)
         initialized = true
-        return changed
+        if (validated && attempt?.wakeIfWaiting() == true) return false
+        if (!start) return false
+        pending = attempt
+        initial = before
+        lostOriginal = lost
+        return true
+    }
+
+    fun finish(current: TunnelAttempt?) {
+        val previous = pending
+        pending = null
+        val changed = lostOriginal || paths != initial
+        initial = emptySet()
+        lostOriginal = false
+        if (previous != null && previous === current && changed) previous.close()
     }
 }

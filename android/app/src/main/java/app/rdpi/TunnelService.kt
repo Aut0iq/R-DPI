@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.content.pm.PackageManager
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -59,10 +60,9 @@ class TunnelService : VpnService() {
     @Volatile private var worker: Thread? = null
     private val cancel = AtomicReference<TunnelAttempt?>()
     private var callback: ConnectivityManager.NetworkCallback? = null
-    private var pendingReconnect: TunnelAttempt? = null
+    private var paths = ValidatedPaths<Network>()
     private val reconnect = Runnable {
-        if (!stopped) pendingReconnect?.close()
-        pendingReconnect = null
+        if (!stopped) paths.finish(cancel.get())
     }
 
     private fun watchNetworks() {
@@ -72,21 +72,20 @@ class TunnelService : VpnService() {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         val listener = object : ConnectivityManager.NetworkCallback() {
-            private val paths = ValidatedPaths<Network>()
-            private fun changed() {
-                if (callback !== this) return
-                main.removeCallbacks(reconnect)
-                pendingReconnect = cancel.get()
-                if (pendingReconnect != null) main.postDelayed(reconnect, 600)
-                lastCounters = null
-                smooth.fill(0.0)
+            private fun changed(network: Network, validated: Boolean, lost: Boolean = false) {
+                if (stopped || callback !== this) return
+                if (paths.update(network, validated, cancel.get(), lost)) {
+                    main.removeCallbacks(reconnect)
+                    main.postDelayed(reconnect, 600)
+                    lastCounters = null
+                    smooth.fill(0.0)
+                }
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                if (paths.update(network, validated)) changed()
+                changed(network, caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
             }
             override fun onLost(network: Network) {
-                if (paths.update(network, false)) changed()
+                changed(network, validated = false, lost = true)
             }
         }
         try {
@@ -284,7 +283,6 @@ class TunnelService : VpnService() {
 
     private fun tunnel() {
         val profile = requireNotNull(Vault(this).profile())
-        val native = NativeClient { update(TunnelState.UP) }
         // The key embeds the UDP inside address (10.77.0.2 per Provisioner);
         // the TCP exit lives one subnet up on rdpi1, and +0x100 carries the
         // address there exactly (10.77.0.2 -> 10.77.1.2). nft forwarding on
@@ -350,6 +348,10 @@ class TunnelService : VpnService() {
                 val attempt = TunnelAttempt { writer.close() }
                 try {
                     if (!cancel.compareAndSet(null, attempt) || stopped || current !== worker) return
+                    val native = NativeClient {
+                        attempt.markReady(SystemClock.elapsedRealtime())
+                        update(TunnelState.UP)
+                    }
                     val stopFd = reader.fd
                     val result = try {
                         if (tcpMode) {
@@ -370,7 +372,7 @@ class TunnelService : VpnService() {
                     if (stopped || current !== worker) return
                     check(result >= 0)
                     update(TunnelState.RETRY)
-                    if (result != 0) attempt.awaitRetry()
+                    if (result != 0) attempt.awaitRetry(SystemClock.elapsedRealtime())
                 } finally {
                     cancel.compareAndSet(attempt, null)
                     reader.use { attempt.close() }
@@ -424,7 +426,7 @@ class TunnelService : VpnService() {
         stopped = true
         traffic.value = TunnelMeter()
         main.removeCallbacks(reconnect)
-        pendingReconnect = null
+        paths = ValidatedPaths()
         callback?.let { listener ->
             runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(listener) }
         }
