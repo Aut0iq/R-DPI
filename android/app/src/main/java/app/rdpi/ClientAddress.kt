@@ -26,7 +26,7 @@ internal object ClientAddress {
         session.firstTileStart()?.let { sample(context.applicationContext, it) }
     }
 
-    fun beforeTunnel() = session.beforeTunnel()
+    fun beforeTunnel(preparedMs: Long) = session.beforeTunnel((1500L - preparedMs).coerceAtLeast(0L))
     fun remember(ip: String) = session.manual(ip)
 
     private fun sample(context: Context, request: CountDownLatch) {

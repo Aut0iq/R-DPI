@@ -261,6 +261,8 @@ impl StreamClient {
             return Err(timeout());
         };
         let mut notify = Some(ready);
+        let mut upload = (cfg!(target_os = "android") && tun.nonblocking)
+            .then(crate::upload::Upload::default);
         loop {
             if end.expired(true) {
                 return Ok(());
@@ -275,7 +277,15 @@ impl StreamClient {
                     f();
                 }
             }
-            let can_read = pipe.can_queue() && end.flow.can_read(now);
+            if let Some(q) = upload.as_mut() {
+                while pipe.can_queue() && end.flow.can_read(now) {
+                    let Some(ip) = q.pop() else { break };
+                    if let Some(inner) = end.flow.ip(ip, now) {
+                        end.send_inner(&mut pipe, &inner);
+                    }
+                }
+            }
+            let can_read = (pipe.can_queue() || upload.is_some()) && end.flow.can_read(now);
             let mut fds = [
                 pollfd(pipe.fd(), pipe.writable()),
                 pollfd(if can_read { tun.fd() } else { -1 }, false),
@@ -296,7 +306,20 @@ impl StreamClient {
                 }
             }
             if fds[1].revents & libc::POLLIN != 0 {
-                end.forward_tun(tun, true, pipe.tun_budget(), &mut pipe)?;
+                if let Some(q) = upload.as_mut().filter(|q| !q.is_empty() || !pipe.can_queue()) {
+                    // Bound work per poll so cancel and incoming TCP ACKs
+                    // remain responsive even when the TUN never empties.
+                    let before = q.dropped;
+                    for _ in 0..16 {
+                        let Some(ip) = tun.read(true)? else { break };
+                        q.push(ip);
+                    }
+                    if q.dropped != before {
+                        crate::tun::UPLOAD_DROPS.fetch_add(q.dropped - before, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    end.forward_tun(tun, true, pipe.tun_budget(), &mut pipe)?;
+                }
             }
         }
     }

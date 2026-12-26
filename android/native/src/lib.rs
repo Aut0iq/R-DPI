@@ -7,7 +7,7 @@ use jni::JNIEnv;
 use jni::objects::{JByteArray, JObject, JString};
 use jni::sys::{jint, jlong};
 use rdpi::{node::Client, session, tcpnode::{StreamClient, TcpCfg}, tun::Tun};
-use rdpi::tun::{TUN_FD_READ, TUN_FD_WRITTEN};
+use rdpi::tun::{TUN_FD_READ, TUN_FD_WRITTEN, UPLOAD_DROPS};
 use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
 
@@ -63,6 +63,11 @@ pub extern "system" fn Java_app_rdpi_NativeClient_run(
         Ok(()) => 2,
         Err(_) => 3,
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_rdpi_NativeClient_uploadDrops(_env: JNIEnv, _obj: JObject) -> jlong {
+    UPLOAD_DROPS.load(Ordering::Relaxed) as jlong
 }
 
 #[unsafe(no_mangle)]

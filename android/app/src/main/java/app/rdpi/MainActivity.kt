@@ -292,6 +292,11 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
         }
     }
     if (saved != null) {
+        if (status == TunnelState.UP) TextButton(onClick = {
+            context.startService(Intent(context, TunnelService::class.java)
+                .setAction(TunnelService.RECONNECT)
+                .putExtra("since", TunnelService.traffic.value.since))
+        }, modifier = Modifier.fillMaxWidth()) { Text("Переподключиться без смены маршрутов") }
         if (!status.active) TextButton(onClick = {
             input = ""
             markSensitive(false)
@@ -391,7 +396,7 @@ private fun SplitRules(current: String, active: Boolean, save: (String) -> Unit,
                 Text(
                     "По одному правилу на строку: «direct geoip:ru» или «direct 203.0.113.0/24». " +
                         "Перечисленные адреса работают напрямую. DNS-серверы VPN остаются в туннеле." +
-                        if (active) " Применится после переподключения." else "",
+                        if (active) " Применится после отключения и нового запуска VPN." else "",
                     color = Muted, style = MaterialTheme.typography.bodyMedium
                 )
                 OutlinedTextField(
@@ -428,7 +433,7 @@ private fun DirectApps(excluded: Set<String>, active: Boolean, save: (Set<String
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Выбранные приложения всегда работают напрямую, без туннеля." +
-                    if (active) " Применится после переподключения." else "",
+                    if (active) " Применится после отключения и нового запуска VPN." else "",
                     color = Muted, style = MaterialTheme.typography.bodyMedium)
                 LazyColumn(Modifier.heightIn(max = 380.dp)) {
                     items(apps.size) { i ->

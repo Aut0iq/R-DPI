@@ -10,7 +10,16 @@ internal class TunnelAttempt(private val closeWriter: () -> Unit) : Closeable {
     private val cancelled = CountDownLatch(1)
 
     // READY and the return from native.run happen on the same worker.
-    private var readyAt: Long? = null
+    @Volatile private var readyAt: Long? = null
+    @Volatile var manualRestart = false
+        private set
+
+    @Synchronized fun restartIfReady(since: Long): Boolean {
+        if (since != readyAt || cancelled.count == 0L) return false
+        manualRestart = true
+        close()
+        return true
+    }
     @Volatile private var waiting = false
 
     fun markReady(elapsedMs: Long) {

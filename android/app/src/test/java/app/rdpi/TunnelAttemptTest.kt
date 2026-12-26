@@ -7,6 +7,24 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class TunnelAttemptTest {
+    @Test fun reconnectOnlyClosesTheMatchingReadyAttemptOnce() {
+        var closed = 0
+        val attempt = TunnelAttempt { closed++ }
+        assertFalse(attempt.restartIfReady(123L))
+        attempt.markReady(123L)
+        assertFalse(attempt.restartIfReady(122L))
+        assertTrue(attempt.restartIfReady(123L))
+        assertFalse(attempt.restartIfReady(123L))
+        assertTrue(attempt.manualRestart)
+        assertEquals(1, closed)
+        assertTrue(attempt.awaitRetry(124L))
+        val next = TunnelAttempt { closed++ }
+        next.markReady(125L)
+        assertFalse(next.restartIfReady(123L))
+        assertFalse(next.manualRestart)
+        assertEquals(1, closed)
+    }
+
     @Test fun briefValidationFlapLeavesWorkingSessionAlone() {
         val paths = ValidatedPaths<Int>()
         var closed = 0

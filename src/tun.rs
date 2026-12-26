@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // (packets injected back towards the user).
 pub static TUN_FD_READ: AtomicU64 = AtomicU64::new(0);
 pub static TUN_FD_WRITTEN: AtomicU64 = AtomicU64::new(0);
+pub static UPLOAD_DROPS: AtomicU64 = AtomicU64::new(0);
 
 pub struct Tun {
     file: File,
