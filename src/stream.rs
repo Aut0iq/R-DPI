@@ -39,6 +39,41 @@ fn interrupted(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Interrupted
 }
 
+// Keep a vendor-specific algorithm if the handset already uses one.
+// TCP_CONGESTION is per socket. The kernel rejects unavailable or
+// restricted algorithms without changing the existing selection.
+#[cfg(any(target_os = "android", test))]
+fn replaceable_tcp(name: &[u8]) -> bool {
+    matches!(name.split(|b| *b == 0).next(), Some(b"cubic" | b"reno"))
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_tcp(fd: RawFd) -> bool {
+    let mut name = [0u8; 16];
+    let mut len = name.len() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            name.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || !replaceable_tcp(&name) {
+        return false;
+    }
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            c"bbr".as_ptr().cast(),
+            4,
+        ) == 0
+    }
+}
+
 // A record in a ring buffer spans at most two contiguous slices. Copy the
 // slices in bulk and advance the head once, without walking a Drain bytewise.
 fn take_bytes(input: &mut VecDeque<u8>, count: usize, mut append: impl FnMut(&[u8])) {
@@ -58,6 +93,10 @@ impl Pipe {
         // Keepalive, or silently dropped connections (middlebox state expiry)
         // stay zombie-invisible for the whole retransmit timeout.
         let fd = stream.as_raw_fd();
+        #[cfg(target_os = "android")]
+        if matches!(shape, Shape::Raw | Shape::Tls { server: false, .. }) {
+            android_tcp(fd);
+        }
         // Per-connection opt-in. Never change host-wide TCP defaults.
         #[cfg(target_os = "linux")]
         if std::env::var("RDPI_TCP_CC").as_deref() == Ok("bbr") {
@@ -323,6 +362,29 @@ mod tests {
         let mut out = Vec::new();
         b.receive(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn android_preserves_existing_bbr_and_vendor_algorithms() {
+        assert!(replaceable_tcp(b"cubic\0"));
+        assert!(replaceable_tcp(b"reno\0\0\0"));
+        for name in ["", "bbr", "bbr2", "cubic_custom", "vegas"] {
+            assert!(!replaceable_tcp(name.as_bytes()));
+        }
+        assert!(!android_tcp(-1));
+    }
+
+    #[test]
+    fn android_cc_selection_leaves_connected_socket_usable() {
+        let (mut client, mut peer) = pair(Shape::Raw, Shape::Raw);
+        // The host may not have BBR or may restrict changing algorithms.
+        // Success and refusal must both leave the same TCP connection usable.
+        let selected = android_tcp(client.fd());
+        if selected {
+            assert!(!android_tcp(client.fd()));
+        }
+        client.queue(b"data");
+        assert_eq!(pump(&mut client, &mut peer), [b"data".to_vec()]);
     }
 
     #[test]

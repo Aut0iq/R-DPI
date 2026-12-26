@@ -19,11 +19,11 @@ for pair in aarch64:arm64-v8a x86_64:x86_64; do
         done
         sys=$prebuilt/sysroot/usr/lib/$target
         [ -f "$sys/26/libc.so" ] && [ -f "$rt/$arch/libunwind.a" ] || exit 1
-        export RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-z -C link-arg=max-page-size=16384
-            -L native=$sys/26 -L native=$sys -L native=$rt/$arch
-            -C link-arg=$sys/26/crtbegin_so.o -C link-arg=-lunwind
-            -C link-arg=-ldl -C link-arg=-llog -C link-arg=-lm -C link-arg=-lc
-            -C link-arg=$rt/libclang_rt.builtins-$arch-android.a -C link-arg=$sys/26/crtend_so.o
+        export RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-z -C link-arg=max-page-size=16384 \
+            -L native=$sys/26 -L native=$sys -L native=$rt/$arch \
+            -C link-arg=$sys/26/crtbegin_so.o -C link-arg=-lunwind \
+            -C link-arg=-ldl -C link-arg=-llog -C link-arg=-lm -C link-arg=-lc \
+            -C link-arg=$rt/libclang_rt.builtins-$arch-android.a -C link-arg=$sys/26/crtend_so.o \
             -C link-arg=--no-undefined -C link-arg=-soname=librdpi_jni.so"
     fi
     cargo build --manifest-path native/Cargo.toml --locked --release --target "$target"
