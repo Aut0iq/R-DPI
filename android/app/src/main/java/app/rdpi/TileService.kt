@@ -18,7 +18,7 @@ class RdpiTileService : TileService() {
     private var listening: Job? = null
 
     override fun onStartListening() {
-        refresh(TunnelService.state.value)
+        listening?.cancel()
         listening = CoroutineScope(Dispatchers.Main).launch {
             TunnelService.state.collect { refresh(it) }
         }
@@ -43,11 +43,11 @@ class RdpiTileService : TileService() {
         }
         // The system VPN consent dialog cannot be shown over the shade, so the
         // first ever connection and the no-profile case go through the app.
-        if (Vault(this).profile() == null || VpnService.prepare(this) != null) {
+        if (!Vault(this).hasProfile() || VpnService.prepare(this) != null) {
             openApp()
             return
         }
-        val service = Intent(this, TunnelService::class.java)
+        val service = TunnelService.startIntent(this)
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(service) else startService(service)
     }
 

@@ -24,8 +24,17 @@ import android.system.StructPollfd
 import java.io.IOException
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class NativeClient(private val ready: () -> Unit) {
     companion object { init { System.loadLibrary("rdpi_jni") } }
@@ -33,7 +42,7 @@ class NativeClient(private val ready: () -> Unit) {
     external fun run(tun: Int, transport: Int, cancel: Int, clientIp: Int, key: ByteArray, tcp: Int, sni: String): Int
     external fun tunRead(): Long
     external fun tunWritten(): Long
-    external fun uploadDrops(): Long
+    external fun uploadTotals(): LongArray?
 }
 
 enum class TunnelState(val label: String) {
@@ -51,8 +60,18 @@ data class TunnelMeter(val since: Long = 0, val rx: Double = 0.0, val tx: Double
 
 class TunnelService : VpnService() {
     companion object {
+        // Android may still be establishing the previous service's VPN.
+        // Serialize workers across service instances, off the main thread.
+        private val tunnelLock = Any()
         val state = MutableStateFlow(TunnelState.OFF)
         val traffic = MutableStateFlow(TunnelMeter())
+        internal val upload = MutableStateFlow<UploadStats?>(null)
+        internal val uploadMarker = MutableStateFlow<UploadStats?>(null)
+        internal val timings = MutableStateFlow<ConnectionTimings?>(null)
+        private const val REQUESTED = "app.rdpi.REQUESTED"
+        internal fun startIntent(context: android.content.Context) =
+            Intent(context, TunnelService::class.java)
+                .putExtra(REQUESTED, SystemClock.elapsedRealtime())
         private const val CHANNEL = "tunnel"
         private const val NOTIFICATION = 41
         const val STOP = "app.rdpi.STOP"
@@ -63,6 +82,8 @@ class TunnelService : VpnService() {
     @Volatile private var worker: Thread? = null
     private val cancel = AtomicReference<TunnelAttempt?>()
     private var callback: ConnectivityManager.NetworkCallback? = null
+    private var defaultListener: ConnectivityManager.NetworkCallback? = null
+    private val expireObserver = Runnable { stopDefaultObserver() }
     private var paths = ValidatedPaths<Network>()
     private val reconnect = Runnable {
         if (!stopped) paths.finish(cancel.get())
@@ -80,8 +101,10 @@ class TunnelService : VpnService() {
                 if (paths.update(network, validated, cancel.get(), lost)) {
                     main.removeCallbacks(reconnect)
                     main.postDelayed(reconnect, 600)
-                    lastCounters = null
-                    smooth.fill(0.0)
+                    // TUN totals continue across a handover. Only physical
+                    // counters may now be from another set of interfaces.
+                    networkGeneration++
+                    smooth.fill(0.0, 2, 4)
                 }
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -100,25 +123,58 @@ class TunnelService : VpnService() {
     }
     @Volatile private var stopped = false
 
-    // tun RX/TX are kernel-side counters: RX is what the app injected back
-    // (user download), TX is what the kernel routed into the tunnel (upload).
-    // The direct shoulder is physical interfaces minus this app's own uid:
-    // everything physical that is not the VPN outer transport is bypass
-    // traffic (split rules, disallowed apps). Both are monotonic counters
-    // since boot sampled in the same tick, so the delta subtraction is exact;
-    // per-cpu accounting batching only jitters and is absorbed by the EMA.
-    // Below API 31 there is no per-interface stats API left to an app, so the
-    // meter simply reads zeros — acceptable, split tunneling needs 33 anyway.
+    // Observe the default network for our UID after establish(). This is
+    // independent of READY and never delays forwarding or triggers a retry.
+    private fun observeDefaultVpn(startedAt: Long) {
+        stopDefaultObserver()
+        val manager = getSystemService(ConnectivityManager::class.java)
+        val listener = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (stopped || defaultListener !== this) return
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                val elapsed = SystemClock.elapsedRealtime() - startedAt
+                timings.value = timings.value?.copy(defaultVpnMs = elapsed)
+                android.util.Log.i("rdpi", "vpn_default_ms=$elapsed")
+                stopDefaultObserver()
+            }
+        }
+        try {
+            manager.registerDefaultNetworkCallback(listener, main)
+            defaultListener = listener
+            main.postDelayed(expireObserver, 15_000L)
+        } catch (_: RuntimeException) {
+            // Diagnostics are optional. Handover callbacks take priority.
+        }
+    }
+
+    private fun stopDefaultObserver() {
+        main.removeCallbacks(expireObserver)
+        val listener = defaultListener ?: return
+        defaultListener = null
+        runCatching {
+            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(listener)
+        }
+    }
+
+    // The bypass figure is an estimate. Physical and UID counters are read
+    // at slightly different times and may be unsupported on a device.
+    private data class Physical(
+        val interfaces: Set<String>,
+        val rx: Long, val tx: Long,
+        val ownRx: Long, val ownTx: Long,
+    )
+
     private data class Counters(
         val rx: Long, val tx: Long,
-        val prx: Long, val ptx: Long,
-        val ownRx: Long, val ownTx: Long,
+        val physical: Physical?,
         val at: Long
     )
     private var lastCounters: Counters? = null
+    private var networkGeneration = 0L
     private val smooth = DoubleArray(4)
-    private var meterGen = 0
-    private var lastDrops = 0L
+    private val meterScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var meterJob: Job? = null
+    private var uploadStart: LongArray? = null
 
     // /proc/net is sealed for untrusted apps since Android 10, so interface
     // counters come from the official per-interface TrafficStats API (31+)
@@ -126,7 +182,9 @@ class TunnelService : VpnService() {
     // type classifies the leg, no interface-name guessing. Networks without
     // a transport we count (WiFi Aware, WiFi Direct, ePDG voice) are skipped:
     // they carry no user payload worth displaying.
-    private val meterNative = NativeClient {}
+    // Load the bundled JNI library on the VPN worker, inside its error
+    // boundary. Constructing the service must not load it on the main thread.
+    private val meterNative by lazy { NativeClient {} }
 
     private fun counters(): Counters {
         // VPN leg is counted at the tun fd inside the core: written-back
@@ -136,32 +194,41 @@ class TunnelService : VpnService() {
         // the meter state dies with it too, so deltas stay consistent.
         val rx = meterNative.tunWritten()
         val tx = meterNative.tunRead()
-        var prx = 0L; var ptx = 0L
-        if (Build.VERSION.SDK_INT >= 31) try {
-            val cm = getSystemService(android.net.ConnectivityManager::class.java)
-            for (net in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(net) ?: continue
-                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) continue
-                if (!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
-                    !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                    !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) continue
-                val iface = cm.getLinkProperties(net)?.interfaceName ?: continue
-                val irx = android.net.TrafficStats.getRxBytes(iface)
-                val itx = android.net.TrafficStats.getTxBytes(iface)
-                if (irx < 0 || itx < 0) continue
-                prx += irx; ptx += itx
-            }
-        } catch (_: Exception) {
-            // Metering is a nicety; it must never take the tunnel down.
+        val at = System.nanoTime()
+        val physical = try {
+            physicalCounters()
+        } catch (_: RuntimeException) {
+            null
         }
+        return Counters(rx, tx, physical, at)
+    }
+
+    private fun physicalCounters(): Physical? {
+        if (Build.VERSION.SDK_INT < 31) return null
+        val interfaces = mutableSetOf<String>()
+        val cm = getSystemService(ConnectivityManager::class.java)
+        var rx = 0L
+        var tx = 0L
+        for (net in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) continue
+            val iface = cm.getLinkProperties(net)?.interfaceName ?: return null
+            if (!interfaces.add(iface)) continue
+            val irx = android.net.TrafficStats.getRxBytes(iface)
+            val itx = android.net.TrafficStats.getTxBytes(iface)
+            if (irx < 0 || itx < 0) return null
+            rx += irx
+            tx += itx
+        }
+        if (interfaces.isEmpty()) return null
         val uid = android.os.Process.myUid()
         val ownRx = android.net.TrafficStats.getUidRxBytes(uid)
         val ownTx = android.net.TrafficStats.getUidTxBytes(uid)
-        return Counters(
-            rx, tx, prx, ptx,
-            if (ownRx < 0) 0 else ownRx, if (ownTx < 0) 0 else ownTx,
-            System.nanoTime()
-        )
+        if (ownRx < 0 || ownTx < 0) return null
+        return Physical(interfaces, rx, tx, ownRx, ownTx)
     }
 
     private fun speedText(now: Counters, prev: Counters): String {
@@ -170,13 +237,19 @@ class TunnelService : VpnService() {
         // EMA over the 1.5 s samples: kills single-sample jitter, stays
         // responsive to real speedtest-scale changes within seconds.
         // Negative subtraction jitter clamps to zero: speed cannot be negative.
-        val raw = doubleArrayOf(
-            (now.rx - prev.rx) * 8 / dt,
-            (now.tx - prev.tx) * 8 / dt,
-            ((now.prx - prev.prx) - (now.ownRx - prev.ownRx)) * 8 / dt,
-            ((now.ptx - prev.ptx) - (now.ownTx - prev.ownTx)) * 8 / dt
-        )
-        for (i in 0..3) {
+        val raw = doubleArrayOf((now.rx - prev.rx) * 8 / dt, (now.tx - prev.tx) * 8 / dt, 0.0, 0.0)
+        val a = prev.physical
+        val b = now.physical
+        val hasPhysical = if (a != null && b != null && a.interfaces == b.interfaces &&
+            b.rx >= a.rx && b.tx >= a.tx && b.ownRx >= a.ownRx && b.ownTx >= a.ownTx) {
+            raw[2] = ((b.rx - a.rx) - (b.ownRx - a.ownRx)) * 8 / dt
+            raw[3] = ((b.tx - a.tx) - (b.ownTx - a.ownTx)) * 8 / dt
+            true
+        } else {
+            smooth.fill(0.0, 2, 4)
+            false
+        }
+        for (i in raw.indices) {
             val sample = if (raw[i] > 0) raw[i] else 0.0
             smooth[i] = if (smooth[i] == 0.0) sample else smooth[i] * 0.5 + sample * 0.5
         }
@@ -185,35 +258,58 @@ class TunnelService : VpnService() {
         val div = if (peak >= 900_000) 1e6 else 1e3
         val unit = if (peak >= 900_000) "Мбит/с" else "Кбит/с"
         val f = { v: Double -> String.format(java.util.Locale("ru"), "%.1f", (v / div)).replace('.', ',') }
-        return " · VPN ↓" + f(smooth[0]) + " ↑" + f(smooth[1]) +
-            " · напр. ↓" + f(smooth[2]) + " ↑" + f(smooth[3]) + " " + unit
+        val direct = if (hasPhysical) " · напр. ↓" + f(smooth[2]) + " ↑" + f(smooth[3]) else ""
+        return " · VPN ↓" + f(smooth[0]) + " ↑" + f(smooth[1]) + direct + " " + unit
     }
 
-    // Generation tag: a stop/start cycle on the same service instance must
-    // retire the old meter chain exactly once — without it a quick off/on
-    // either killed metering for good or ran two chains at once.
-    private fun meter(gen: Int) {
-        if (stopped || gen != meterGen) return
-        val dropped = meterNative.uploadDrops()
-        if (dropped > lastDrops) {
-            android.util.Log.i("rdpi", "upload_queue_drops=${dropped - lastDrops}")
-            lastDrops = dropped
+    // Keep Binder calls off the UI thread. Cancel the previous sampler on
+    // every transition; a slow result cannot update a replacement session.
+    private fun startMeter(since: Long) {
+        meterJob?.cancel()
+        meterJob = meterScope.launch {
+            var displayed: String? = null
+            while (!stopped && traffic.value.since == since && state.value == TunnelState.UP) {
+                val previous = lastCounters
+                val generation = networkGeneration
+                val baseline = uploadStart
+                val (sample, stats) = withContext(Dispatchers.IO) {
+                    val counters = counters()
+                    val totals = baseline?.let {
+                        UploadStats.since(it, meterNative.uploadTotals(), SystemClock.elapsedRealtime())
+                    }
+                    counters to totals
+                }
+                if (stopped || traffic.value.since != since || state.value != TunnelState.UP) return@launch
+                val now = if (generation == networkGeneration) sample else sample.copy(physical = null)
+                if (stats != null && cancel.get()?.isReady(since) == true) upload.value = stats
+                if (previous != null && previous === lastCounters) {
+                    val text = TunnelState.UP.label + speedText(now, previous)
+                    if (text != displayed && refreshNotification(TunnelState.UP, text)) {
+                        displayed = text
+                    }
+                }
+                lastCounters = now
+                delay(1500)
+            }
         }
-        val now = counters()
-        val prev = lastCounters
-        lastCounters = now
-        if (prev != null && state.value == TunnelState.UP) {
-            val text = TunnelState.UP.label + speedText(now, prev)
-            getSystemService(NotificationManager::class.java)
-                .notify(NOTIFICATION, notification(TunnelState.UP, text))
-        }
-        main.postDelayed({ meter(gen) }, 1500)
     }
 
     private fun openApp() = PendingIntent.getActivity(
         this, 0, Intent(this, MainActivity::class.java),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
+
+    // Initial startForeground remains mandatory. Losing permission to
+    // refresh the optional speed text must not interrupt forwarding.
+    private fun refreshNotification(status: TunnelState, text: String = status.label): Boolean {
+        return try {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(status, text))
+            true
+        } catch (_: SecurityException) {
+            // Permission may have changed since startForeground.
+            false
+        }
+    }
 
     private fun notification(status: TunnelState, text: String = status.label): Notification {
         val stop = PendingIntent.getService(
@@ -228,16 +324,20 @@ class TunnelService : VpnService() {
             .build()
     }
 
-    private fun update(status: TunnelState, since: Long = 0L) {
+    private fun update(status: TunnelState, since: Long = 0L, owner: TunnelAttempt? = null) {
         val source = Thread.currentThread()
         main.post {
-            if (worker === source && !stopped && state.value != status) {
+            if (owner != null && (owner !== cancel.get() || !owner.isReady(since))) return@post
+            if (worker === source && !stopped &&
+                (state.value != status || status == TunnelState.UP && since != traffic.value.since)) {
+                meterJob?.cancel()
                 lastCounters = null
                 smooth.fill(0.0)
                 traffic.value = if (status == TunnelState.UP)
                     TunnelMeter(since) else TunnelMeter()
                 state.value = status
-                getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(status))
+                refreshNotification(status)
+                if (status == TunnelState.UP) startMeter(since)
             }
         }
     }
@@ -261,22 +361,30 @@ class TunnelService : VpnService() {
             return START_NOT_STICKY
         }
         if (!stopped && worker?.isAlive == true) return START_NOT_STICKY
+        val received = SystemClock.elapsedRealtime()
+        val requested = intent?.getLongExtra(REQUESTED, received)
+            ?.takeIf { it in 0L..received } ?: received
         stopped = false
+        timings.value = null
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "VPN", NotificationManager.IMPORTANCE_LOW)
         )
         ClientAddress.starting(this)
         state.value = TunnelState.ROUTES
         startForeground(NOTIFICATION, notification(TunnelState.ROUTES))
-        meterGen++
-        lastDrops = meterNative.uploadDrops()
-        lastCounters = counters()
-        val gen = meterGen
-        main.postDelayed({ meter(gen) }, 1500)
+        meterJob?.cancel()
+        uploadStart = null
+        upload.value = null
+        uploadMarker.value = null
+        lastCounters = null
         watchNetworks()
         worker = thread(name = "rdpi-vpn", start = false) {
             try {
-                if (!stopped && worker === Thread.currentThread()) tunnel()
+                // Android can still be in establish() when the user stops
+                // and starts again. Retire that TUN before installing another.
+                synchronized(tunnelLock) {
+                    if (!stopped && worker === Thread.currentThread()) tunnel(requested)
+                }
             } catch (_: InterruptedException) {
                 // Stopped while waiting to reconnect.
             } catch (_: Exception) {
@@ -300,22 +408,31 @@ class TunnelService : VpnService() {
         }
     }
 
-    private fun tunnel() {
+    private fun tunnel(requested: Long) {
         val preparing = SystemClock.elapsedRealtime()
-        val profile = requireNotNull(Vault(this).profile())
+        val vault = Vault(this)
+        val profile = requireNotNull(vault.transportProfile())
+        val profileAt = SystemClock.elapsedRealtime()
         // The key embeds the UDP inside address (10.77.0.2 per Provisioner);
         // the TCP exit lives one subnet up on rdpi1, and +0x100 carries the
         // address there exactly (10.77.0.2 -> 10.77.1.2). nft forwarding on
         // the server pins both addresses, so a hand-made key that already
         // embeds the TCP address breaks the return path in TCP mode.
         val tcpMode = profile.tcp || profile.mask != null
+        if (tcpMode) {
+            val baseline = meterNative.uploadTotals()
+            val source = Thread.currentThread()
+            main.post {
+                if (!stopped && worker === source) uploadStart = baseline
+            }
+        }
         val clientIp = if (tcpMode) profile.clientIp + 0x100 else profile.clientIp
         val clientAddress = if (tcpMode) {
             "${clientIp ushr 24}.${clientIp ushr 16 and 255}.${clientIp ushr 8 and 255}.${clientIp and 255}"
         } else profile.address
         // Tunnel IPv6 mirrors the core derivation fd77:9::<v4 hex> so both
         // tunnel ends and the validator agree without extra configuration.
-        val ipv6 = Vault(this).ipv6()
+        val ipv6 = vault.ipv6()
         val client6 = "fd77:9::%x:%x".format(clientIp ushr 16, clientIp and 0xffff)
         val builder = Builder().setSession("R-DPI").setMtu(1280)
             .addAddress(clientAddress, 32)
@@ -327,64 +444,96 @@ class TunnelService : VpnService() {
         // derived client6 source is ever admitted by the native TUN filter.
         builder.addRoute("::", 0)
         if (ipv6) builder.addAddress(client6, 64)
-        for (pkg in Vault(this).excluded()) {
+        for (pkg in vault.excluded()) {
             try {
                 builder.addDisallowedApplication(pkg)
             } catch (_: PackageManager.NameNotFoundException) {
                 // Uninstalled since the choice was made.
             }
         }
-        val splitText = Vault(this).split()
+        val rulesStart = SystemClock.elapsedRealtime()
+        val splitText = vault.split()
+        val rulesLoaded: Long
+        var routeCount = 0
         if (splitText.isNotBlank()) {
             // Route exclusion needs API 33; below that the only honest answer
             // is to refuse rather than silently tunnel what the user asked
             // to keep direct.
             check(Build.VERSION.SDK_INT >= 33) { "Split tunneling needs Android 13 or newer" }
-            val split = Split.parse(splitText) { cc ->
-                runCatching { assets.open("geoip/$cc-v4.zone").close() }.isSuccess
-            }
-            val started = System.nanoTime()
-            var count = 0
-            for (prefix in split.cidrs) {
+            val split = Split.parse(splitText) { cc -> Split.hasCountry(this, cc) }
+            val prefixes = split.exclusions(this)
+            rulesLoaded = SystemClock.elapsedRealtime()
+            routeCount = prefixes.size
+            for (prefix in prefixes) {
+                if (stopped || Thread.currentThread() !== worker) return
                 builder.excludeRoute(prefix)
-                count++
             }
-            for (cc in split.countries) {
-                for (prefix in Split.zone(this, cc, false)) { builder.excludeRoute(prefix); count++ }
-                for (prefix in Split.zone(this, cc, true)) { builder.excludeRoute(prefix); count++ }
-            }
-            android.util.Log.i("rdpi", "split: $count excluded routes prepared in " +
-                ((System.nanoTime() - started) / 1_000_000) + "ms")
-        }
+        } else rulesLoaded = SystemClock.elapsedRealtime()
+        val routesApplied = SystemClock.elapsedRealtime()
         // More-specific DNS routes win even when a DIRECT country includes
         // a configured resolver.
         builder.addRoute("1.1.1.1", 32).addRoute("9.9.9.9", 32)
         // The opening address lookup can overlap local route preparation.
         // Finish it before Android changes the physical default route.
-        ClientAddress.beforeTunnel(SystemClock.elapsedRealtime() - preparing)
+        val waitingAt = SystemClock.elapsedRealtime()
+        ClientAddress.beforeTunnel(waitingAt - preparing)
         val current = Thread.currentThread()
         if (stopped || current !== worker) return
         val installing = SystemClock.elapsedRealtime()
         val tun = builder.establish()
         requireNotNull(tun).use { device ->
-            android.util.Log.i("rdpi", "prepare_ms=${installing - preparing} establish_ms=${SystemClock.elapsedRealtime() - installing}")
+            val establishedAt = SystemClock.elapsedRealtime()
+            val initial = ConnectionTimings(
+                workerMs = preparing - requested,
+                profileMs = profileAt - preparing,
+                builderMs = (rulesStart - profileAt) + (waitingAt - routesApplied),
+                loadRulesMs = rulesLoaded - rulesStart,
+                applyRulesMs = routesApplied - rulesLoaded,
+                excludedRoutes = routeCount,
+                addressWaitMs = installing - waitingAt,
+                establishMs = establishedAt - installing,
+            )
+            main.post {
+                if (worker === current && !stopped) {
+                    timings.value = initial
+                    observeDefaultVpn(establishedAt)
+                }
+            }
+            android.util.Log.i("rdpi", "prepare_ms=${installing - preparing} establish_ms=${initial.establishMs} " +
+                "worker_ms=${initial.workerMs} profile_ms=${initial.profileMs} builder_ms=${initial.builderMs} " +
+                "rules_ms=${initial.loadRulesMs} exclude_ms=${initial.applyRulesMs} " +
+                "routes=${initial.excludedRoutes} address_wait_ms=${initial.addressWaitMs}")
             update(TunnelState.DIALING)
+            var attempts = 0
             while (!stopped && current === worker) {
                 val (reader, writer) = ParcelFileDescriptor.createPipe()
                 val attempt = TunnelAttempt { writer.close() }
                 try {
                     if (!cancel.compareAndSet(null, attempt) || stopped || current !== worker) return
+                    val attemptNumber = ++attempts
                     val dialing = SystemClock.elapsedRealtime()
+                    var transportReady: Long? = null
                     val native = NativeClient {
                         val now = SystemClock.elapsedRealtime()
                         attempt.markReady(now)
-                        android.util.Log.i("rdpi", "ready_ms=${now - dialing}")
-                        update(TunnelState.UP, now)
+                        val connected = transportReady ?: dialing
+                        main.post {
+                            if (worker === current && !stopped) {
+                                timings.value = timings.value?.ready(
+                                    attemptNumber, now - requested, connected - dialing, now - connected
+                                )
+                            }
+                        }
+                        android.util.Log.i("rdpi", "attempt=$attemptNumber ready_ms=${now - dialing} " +
+                            "since_request_ms=${now - requested} " +
+                            "socket_ms=${connected - dialing} handshake_ms=${now - connected}")
+                        update(TunnelState.UP, now, attempt)
                     }
                     val stopFd = reader.fd
                     val result = try {
                         if (tcpMode) {
                             dialTcp(profile, reader).use { transport ->
+                                transportReady = SystemClock.elapsedRealtime()
                                 native.run(device.fd, transport.fd, stopFd, clientIp, profile.key, 1, profile.mask ?: "")
                             }
                         } else {
@@ -392,16 +541,56 @@ class TunnelService : VpnService() {
                                 check(protect(socket)) { "Cannot protect VPN transport" }
                                 socket.connect(InetSocketAddress(profile.entry, profile.port))
                                 ParcelFileDescriptor.fromDatagramSocket(socket).use { udp ->
+                                    transportReady = SystemClock.elapsedRealtime()
                                     native.run(device.fd, udp.fd, stopFd, clientIp, profile.key, 0, "")
                                 }
                             }
                         }
-                    } catch (_: IOException) { 3 }
-                    catch (_: ErrnoException) { 3 }
+                    } catch (_: SocketTimeoutException) { 1 }
+                    catch (_: IOException) { 3 }
+                    catch (e: ErrnoException) { if (e.errno == OsConstants.ETIMEDOUT) 1 else 3 }
+                    finally { attempt.finishSession() }
                     if (stopped || current !== worker) return
                     check(result >= 0)
-                    update(if (attempt.manualRestart) TunnelState.DIALING else TunnelState.RETRY)
-                    if (result != 0) attempt.awaitRetry(SystemClock.elapsedRealtime())
+                    if (tcpMode) {
+                        // Drop has now accounted for packets left in the queue.
+                        // Publish the final sample even if the next dial fails.
+                        val finalTotals = meterNative.uploadTotals()
+                        val sampledAt = SystemClock.elapsedRealtime()
+                        main.post {
+                            if (worker === current && !stopped) {
+                                upload.value = UploadStats.since(uploadStart, finalTotals, sampledAt)
+                            }
+                        }
+                    }
+                    val manual = attempt.manualRestart
+                    val handover = attempt.networkRestart
+                    val stage = when {
+                        transportReady == null -> FailureStage.SOCKET
+                        attempt.reachedReady -> FailureStage.SESSION
+                        else -> FailureStage.HANDSHAKE
+                    }
+                    val elapsed = SystemClock.elapsedRealtime() - dialing
+                    val failure = if (result != 0 && !manual && !handover) {
+                        android.util.Log.i("rdpi", "attempt=$attemptNumber end_stage=${stage.code} " +
+                            "code=$result attempt_ms=$elapsed")
+                        AttemptFailure(attemptNumber, stage, elapsed, result)
+                    } else null
+                    main.post {
+                        if (worker === current && !stopped) {
+                            val snapshot = timings.value ?: return@post
+                            timings.value = when {
+                                manual -> snapshot.copy(manualRestarts = snapshot.manualRestarts + 1)
+                                handover -> snapshot.copy(handovers = snapshot.handovers + 1)
+                                failure != null -> snapshot.copy(lastFailure = failure)
+                                else -> snapshot
+                            }
+                        }
+                    }
+                    update(if (manual || handover) TunnelState.DIALING else TunnelState.RETRY)
+                    if (failure != null) {
+                        attempt.awaitRetry(SystemClock.elapsedRealtime())
+                    }
                 } finally {
                     cancel.compareAndSet(attempt, null)
                     reader.use { attempt.close() }
@@ -427,7 +616,7 @@ class TunnelService : VpnService() {
             try {
                 Os.connect(fd, InetSocketAddress(profile.entry, profile.port))
             } catch (e: ErrnoException) {
-                if (e.errno != OsConstants.EINPROGRESS) throw IOException(e)
+                if (e.errno != OsConstants.EINPROGRESS) throw e
             }
             val polls = arrayOf(StructPollfd().apply {
                 this.fd = fd
@@ -436,7 +625,22 @@ class TunnelService : VpnService() {
                 this.fd = stop.fileDescriptor
                 events = OsConstants.POLLIN.toShort()
             })
-            if (Os.poll(polls, 8000) <= 0 || polls[1].revents.toInt() != 0) throw IOException("Connection timed out")
+            // A signal can interrupt poll without completing the connection.
+            // Retry only that wait, never reset the original connect budget.
+            val deadline = SystemClock.elapsedRealtime() + 8_000L
+            while (true) {
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0L) throw SocketTimeoutException("Connection timed out")
+                val events = try {
+                    Os.poll(polls, remaining.toInt())
+                } catch (e: ErrnoException) {
+                    if (e.errno == OsConstants.EINTR) continue
+                    throw e
+                }
+                if (events <= 0) throw SocketTimeoutException("Connection timed out")
+                if (polls[1].revents.toInt() != 0) throw IOException("Connection cancelled")
+                if (polls[0].revents.toInt() != 0) break
+            }
             try {
                 Os.getpeername(fd)
             } catch (e: ErrnoException) {
@@ -453,8 +657,15 @@ class TunnelService : VpnService() {
 
     private fun shutdown() {
         stopped = true
+        meterJob?.cancel()
+        meterJob = null
+        uploadStart = null
+        upload.value = null
+        uploadMarker.value = null
+        timings.value = null
         traffic.value = TunnelMeter()
         main.removeCallbacks(reconnect)
+        stopDefaultObserver()
         paths = ValidatedPaths()
         callback?.let { listener ->
             runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(listener) }
@@ -472,6 +683,7 @@ class TunnelService : VpnService() {
 
     override fun onDestroy() {
         shutdown()
+        meterScope.cancel()
         super.onDestroy()
     }
 }

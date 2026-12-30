@@ -1,6 +1,7 @@
 package app.rdpi
 
 import java.io.Closeable
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -11,16 +12,35 @@ internal class TunnelAttempt(private val closeWriter: () -> Unit) : Closeable {
 
     // READY and the return from native.run happen on the same worker.
     @Volatile private var readyAt: Long? = null
+    @Volatile private var finished = false
+    val reachedReady: Boolean get() = readyAt != null
+    @Volatile var networkRestart = false
+        private set
     @Volatile var manualRestart = false
         private set
 
+    fun isReady(since: Long): Boolean = since == readyAt && !finished && cancelled.count != 0L
+
+    // Keep cancellation available to wake a retry, but retire ownership of
+    // READY as soon as the native session returns, before sleeping for retry.
+    @Synchronized fun finishSession() {
+        finished = true
+    }
+
     @Synchronized fun restartIfReady(since: Long): Boolean {
-        if (since != readyAt || cancelled.count == 0L) return false
+        if (!isReady(since)) return false
         manualRestart = true
         close()
         return true
     }
-    @Volatile private var waiting = false
+
+    @Synchronized fun restartForNetwork() {
+        if (cancelled.count == 0L) return
+        // After native return this only wakes the retry delay. Preserve
+        // the reason the session actually ended.
+        if (!finished) networkRestart = true
+        close()
+    }
 
     fun markReady(elapsedMs: Long) {
         readyAt = elapsedMs
@@ -33,16 +53,14 @@ internal class TunnelAttempt(private val closeWriter: () -> Unit) : Closeable {
     }
 
     fun awaitRetry(elapsedMs: Long): Boolean {
-        waiting = true
-        return try {
-            cancelled.await(retryDelayMs(elapsedMs), TimeUnit.MILLISECONDS)
-        } finally {
-            waiting = false
-        }
+        finishSession()
+        return cancelled.await(retryDelayMs(elapsedMs), TimeUnit.MILLISECONDS)
     }
 
     fun wakeIfWaiting(): Boolean {
-        if (!waiting) return false
+        // A newly validated path may arrive between the native return and
+        // awaitRetry(). Latch it now so that no wakeup is lost in that gap.
+        if (!finished || cancelled.count == 0L) return false
         close()
         return true
     }
@@ -51,6 +69,8 @@ internal class TunnelAttempt(private val closeWriter: () -> Unit) : Closeable {
         if (cancelled.count == 0L) return
         try {
             closeWriter()
+        } catch (_: IOException) {
+            // A pipe already being torn down must not abort service teardown.
         } finally {
             cancelled.countDown()
         }
@@ -88,6 +108,6 @@ internal class ValidatedPaths<T> {
         val changed = lostOriginal || paths != initial
         initial = emptySet()
         lostOriginal = false
-        if (previous != null && previous === current && changed) previous.close()
+        if (previous != null && previous === current && changed) previous.restartForNetwork()
     }
 }

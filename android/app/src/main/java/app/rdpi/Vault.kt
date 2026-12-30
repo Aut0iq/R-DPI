@@ -46,8 +46,12 @@ class Vault(context: Context) {
         return cipher(name, blob.copyOf(12)).doFinal(blob, 12, blob.size - 12)
     }
 
-    fun profile(): Profile? = read("profile")?.let {
-        val profile = Profile.parse(it.decodeToString())
+    // The VPN path doesn't need the separate Keystore operation for map hints.
+    fun hasProfile(): Boolean = prefs.contains("profile")
+
+    fun transportProfile(): Profile? = read("profile")?.let { Profile.parse(it.decodeToString()) }
+
+    fun profile(): Profile? = transportProfile()?.let { profile ->
         // An unavailable map must never block VPN startup.
         val hints = runCatching { read("orbit")?.let { bytes -> OrbitHints.decode(bytes) } }.getOrNull()
         if (hints == null) profile else profile.mapped(hints)

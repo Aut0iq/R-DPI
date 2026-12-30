@@ -263,6 +263,7 @@ impl StreamClient {
         let mut notify = Some(ready);
         let mut upload = (cfg!(target_os = "android") && tun.nonblocking)
             .then(crate::upload::Upload::default);
+        let mut frames = Vec::new();
         loop {
             if end.expired(true) {
                 return Ok(());
@@ -277,45 +278,55 @@ impl StreamClient {
                     f();
                 }
             }
+            let mut local_work = false;
             if let Some(q) = upload.as_mut() {
-                while pipe.can_queue() && end.flow.can_read(now) {
+                // Give socket reads and cancellation a turn even if a large
+                // number of small packets fit into the stream buffer at once.
+                for _ in 0..crate::upload::READ_BATCH {
+                    if q.is_empty() || !pipe.can_queue() || !end.flow.can_read(now) {
+                        break;
+                    }
                     let Some(ip) = q.pop() else { break };
                     if let Some(inner) = end.flow.ip(ip, now) {
                         end.send_inner(&mut pipe, &inner);
                     }
                 }
+                local_work = !q.is_empty() && pipe.can_queue() && end.flow.can_read(now);
             }
-            let can_read = (pipe.can_queue() || upload.is_some()) && end.flow.can_read(now);
+            // A full Android queue blocks only TUN reads. The socket remains
+            // polled for reads and writes, and cancel always stays armed.
+            let room = upload.as_ref().map_or_else(|| pipe.can_queue(), crate::upload::Upload::has_room);
+            let can_read = room && end.flow.can_read(now);
             let mut fds = [
                 pollfd(pipe.fd(), pipe.writable()),
                 pollfd(if can_read { tun.fd() } else { -1 }, false),
                 pollfd(cancel.unwrap_or(-1), false),
             ];
-            wait(&mut fds, end.flow.wait(now))?;
+            // A partial drain must not sleep until another fd becomes ready.
+            // As soon as either limit blocks, resume normal blocking poll.
+            let delay = if local_work { Duration::ZERO } else { end.flow.wait(now) };
+            wait(&mut fds, delay)?;
             if fds[2].revents != 0 {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "client stopped"));
+            }
+            #[cfg(target_os = "android")]
+            if fds[0].revents & libc::POLLOUT == 0 {
+                // Reuse a wakeup the client already needed. No new timer.
+                pipe.observe_blocked_write();
             }
             if fds[0].revents & libc::POLLOUT != 0 {
                 pipe.flush()?;
             }
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                let mut frames = Vec::new();
                 pipe.receive(&mut frames)?;
-                for frame in frames {
+                for frame in frames.drain(..) {
                     end.inbound(tun, true, &frame)?;
                 }
             }
             if fds[1].revents & libc::POLLIN != 0 {
                 if let Some(q) = upload.as_mut().filter(|q| !q.is_empty() || !pipe.can_queue()) {
-                    // Bound work per poll so cancel and incoming TCP ACKs
-                    // remain responsive even when the TUN never empties.
-                    let before = q.dropped;
-                    for _ in 0..16 {
-                        let Some(ip) = tun.read(true)? else { break };
-                        q.push(ip);
-                    }
-                    if q.dropped != before {
-                        crate::tun::UPLOAD_DROPS.fetch_add(q.dropped - before, std::sync::atomic::Ordering::Relaxed);
+                    if end.flow.can_read(Instant::now()) {
+                        q.fill(|| tun.read(true))?;
                     }
                 } else {
                     end.forward_tun(tun, true, pipe.tun_budget(), &mut pipe)?;

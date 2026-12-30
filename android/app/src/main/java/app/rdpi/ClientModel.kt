@@ -36,11 +36,25 @@ class ClientModel(app: Application) : AndroidViewModel(app) {
         private set
 
     init {
+        prepareCountries()
         viewModelScope.launch {
             try {
                 profile = withContext(Dispatchers.IO) { vault.profile() }
             } catch (_: Exception) {
                 message = "Не удалось прочитать профиль. Импортируйте ключ заново."
+            }
+        }
+    }
+
+    fun prepareCountries() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                Split.prepareCountries(getApplication(), vault.split())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Optional warm-up only. TunnelService reports a setup error
+                // if loading the required routes still fails at connect time.
             }
         }
     }

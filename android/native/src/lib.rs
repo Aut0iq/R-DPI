@@ -5,9 +5,9 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JObject, JString};
-use jni::sys::{jint, jlong};
+use jni::sys::{jint, jlong, jlongArray};
 use rdpi::{node::Client, session, tcpnode::{StreamClient, TcpCfg}, tun::Tun};
-use rdpi::tun::{TUN_FD_READ, TUN_FD_WRITTEN, UPLOAD_DROPS};
+use rdpi::tun::{TUN_FD_READ, TUN_FD_WRITTEN};
 use std::sync::atomic::Ordering;
 use zeroize::Zeroizing;
 
@@ -66,8 +66,18 @@ pub extern "system" fn Java_app_rdpi_NativeClient_run(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_rdpi_NativeClient_uploadDrops(_env: JNIEnv, _obj: JObject) -> jlong {
-    UPLOAD_DROPS.load(Ordering::Relaxed) as jlong
+pub extern "system" fn Java_app_rdpi_NativeClient_uploadTotals(
+    env: JNIEnv,
+    _obj: JObject,
+) -> jlongArray {
+    let totals = rdpi::android_upload_totals();
+    let Ok(result) = env.new_long_array(totals.len() as jint) else {
+        return std::ptr::null_mut();
+    };
+    if env.set_long_array_region(&result, 0, &totals).is_err() {
+        return std::ptr::null_mut();
+    }
+    result.into_raw()
 }
 
 #[unsafe(no_mangle)]

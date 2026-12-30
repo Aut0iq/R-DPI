@@ -198,6 +198,13 @@ impl Pipe {
         !self.output.is_empty()
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn observe_blocked_write(&mut self) {
+        if self.writable() {
+            self.queue.observe_blocked(self.stream.as_raw_fd(), std::time::Instant::now());
+        }
+    }
+
     pub fn can_queue(&self) -> bool {
         self.output.len() < self.queue.limit()
     }
@@ -212,6 +219,8 @@ impl Pipe {
 
     pub fn queue(&mut self, frame: &[u8]) {
         let len = frame.len() as u16;
+        // Grow once for the frame, including its existing length fields.
+        self.output.reserve(frame.len() + if self.shape.is_some() { 7 } else { 2 });
         if self.shape.is_some() {
             let payload_len = len + 2;
             self.output.extend([0x17, 0x03, 0x03]);
@@ -224,8 +233,15 @@ impl Pipe {
     pub fn flush(&mut self) -> io::Result<()> {
         self.queue.refresh(self.stream.as_raw_fd());
         while !self.output.is_empty() {
-            let contiguous = self.output.as_slices().0;
-            match self.stream.write(contiguous) {
+            let (head, tail) = self.output.as_slices();
+            let written = if cfg!(target_os = "android") && !tail.is_empty() {
+                // Hand both regions to one socket write, without flattening
+                // the ring or waiting for more data. drain handles short I/O.
+                self.stream.write_vectored(&[io::IoSlice::new(head), io::IoSlice::new(tail)])
+            } else {
+                self.stream.write(head)
+            };
+            match written {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "pipe closed")),
                 Ok(n) => { drop(self.output.drain(..n)); }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),

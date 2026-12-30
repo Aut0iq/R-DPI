@@ -50,6 +50,10 @@ pub(crate) struct Queue {
     sampled: Instant,
     last: Option<Stats>,
     limit: usize,
+    #[cfg(target_os = "android")]
+    observed: Option<Stats>,
+    #[cfg(target_os = "android")]
+    observed_at: Instant,
 }
 
 impl Queue {
@@ -57,10 +61,15 @@ impl Queue {
         let last = Stats::read(fd);
         let limit = if last.is_some() { MAX / 2 } else { MAX };
         set_lowat(fd, limit);
+        let now = Instant::now();
         Self {
-            sampled: Instant::now(),
+            sampled: now,
             last,
             limit,
+            #[cfg(target_os = "android")]
+            observed: last,
+            #[cfg(target_os = "android")]
+            observed_at: now,
         }
     }
 
@@ -74,6 +83,28 @@ impl Queue {
         self.last.is_some() && self.limit > MAX / 2
     }
 
+    // Keep diagnostic sampling separate from the controller. An extra
+    // observation during a blocked write must not move its rate baseline,
+    // change the next refresh time or count a TCP_INFO delta twice.
+    #[cfg(target_os = "android")]
+    fn observe(&mut self, now: Instant, next: Option<Stats>) {
+        if let (Some(prev), Some(cur)) = (self.observed, next) {
+            crate::upload::account_tcp(
+                cur.acked.saturating_sub(prev.acked),
+                cur.retrans.wrapping_sub(prev.retrans),
+            );
+        }
+        self.observed_at = now;
+        self.observed = next;
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn observe_blocked(&mut self, fd: RawFd, now: Instant) {
+        if now.saturating_duration_since(self.observed_at) >= Duration::from_secs(1) {
+            self.observe(now, Stats::read(fd));
+        }
+    }
+
     pub fn refresh(&mut self, fd: RawFd) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.sampled);
@@ -82,13 +113,13 @@ impl Queue {
         }
         self.sampled = now;
         let sample = Stats::read(fd);
+        #[cfg(target_os = "android")]
+        self.observe(now, sample);
         let old = self.last;
         self.last = sample;
         let limit = match (old, sample) {
             (_, None) => MAX,
-            (Some(prev), Some(cur)) => {
-                next_limit(self.limit, prev, cur, elapsed)
-            }
+            (Some(prev), Some(cur)) => next_limit(self.limit, prev, cur, elapsed),
             _ => MAX / 2,
         };
         if self.limit != limit {
@@ -152,7 +183,15 @@ mod tests {
     use super::*;
     #[test]
     fn batching_requires_measured_capacity() {
-        let mut queue = Queue { sampled: Instant::now(), last: None, limit: MAX };
+        let mut queue = Queue {
+            sampled: Instant::now(),
+            last: None,
+            limit: MAX,
+            #[cfg(target_os = "android")]
+            observed: None,
+            #[cfg(target_os = "android")]
+            observed_at: Instant::now(),
+        };
         assert!(!queue.can_batch());
         queue.last = Some(Stats::default());
         assert!(queue.can_batch());

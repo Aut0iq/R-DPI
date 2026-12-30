@@ -7,6 +7,7 @@ mod shape;
 mod stream;
 mod queue;
 mod upload;
+pub use upload::android_upload_totals;
 pub mod session;
 mod transport;
 pub mod tun;

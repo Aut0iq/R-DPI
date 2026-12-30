@@ -1,5 +1,6 @@
 ﻿package app.rdpi
 
+
 import android.Manifest
 import android.app.Activity
 import android.content.ClipData
@@ -213,7 +214,7 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
     val service = Intent(context, TunnelService::class.java)
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         model.externalDialog = false
-        if (it.resultCode == Activity.RESULT_OK) context.startForegroundService(service)
+        if (it.resultCode == Activity.RESULT_OK) context.startForegroundService(TunnelService.startIntent(context))
         else model.message = "Android не разрешил запуск VPN."
     }
     fun prepare() {
@@ -221,7 +222,7 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
         if (intent != null) {
             model.externalDialog = true
             permission.launch(intent)
-        } else context.startForegroundService(service)
+        } else context.startForegroundService(TunnelService.startIntent(context))
     }
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         model.externalDialog = false
@@ -292,11 +293,7 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
         }
     }
     if (saved != null) {
-        if (status == TunnelState.UP) TextButton(onClick = {
-            context.startService(Intent(context, TunnelService::class.java)
-                .setAction(TunnelService.RECONNECT)
-                .putExtra("since", TunnelService.traffic.value.since))
-        }, modifier = Modifier.fillMaxWidth()) { Text("Переподключиться без смены маршрутов") }
+        if (status == TunnelState.UP) ReconnectButton()
         if (!status.active) TextButton(onClick = {
             input = ""
             markSensitive(false)
@@ -310,6 +307,24 @@ private fun Connection(model: ClientModel, status: TunnelState, markSensitive: (
             text = { Text("Сохранённый ключ будет заменён ключом для ${profile.entry}.") },
             confirmButton = { TextButton({ replace = null; save(profile) }) { Text("Заменить") } },
             dismissButton = { TextButton({ replace = null }) { Text("Отмена") } })
+    }
+}
+
+@Composable
+private fun ReconnectButton() {
+    val context = LocalContext.current
+    val meter = TunnelService.traffic.collectAsStateWithLifecycle()
+    // Speed changes should not recompose the screen just to keep the
+    // connection identity captured by this button up to date.
+    val shownSession = remember(meter) {
+        androidx.compose.runtime.derivedStateOf { meter.value.since }
+    }.value
+    TextButton(onClick = {
+        context.startService(Intent(context, TunnelService::class.java)
+            .setAction(TunnelService.RECONNECT)
+            .putExtra("since", shownSession))
+    }, enabled = shownSession > 0L, modifier = Modifier.fillMaxWidth()) {
+        Text("Переподключиться без смены маршрутов")
     }
 }
 
@@ -373,22 +388,146 @@ private fun Settings(model: ClientModel, status: TunnelState) {
     }
     if (showSplit) SplitRules(split, status.active, { rules ->
         Vault(context).saveSplit(rules)
+        model.prepareCountries()
         split = rules
         showSplit = false
     }) { showSplit = false }
-    Text("IPv4 и DNS идут через VPN. Один ключ рассчитан на одно активное устройство.",
+    Text("DNS идёт через VPN. Прямые исключения задаются выше. Один ключ рассчитан на одно активное устройство.",
         color = Muted, style = MaterialTheme.typography.bodyMedium)
+    if (status.active) ConnectionDetails()
+    if (status.active && saved != null && (saved.tcp || saved.mask != null)) {
+        UploadDetails()
+    }
+}
+
+@Composable
+private fun ConnectionDetails() {
+    var expanded by remember { mutableStateOf(false) }
+    TextButton(onClick = { expanded = !expanded }) {
+        Text(if (expanded) "Скрыть этапы подключения" else "Этапы подключения")
+    }
+    if (!expanded) return
+    val sample by TunnelService.timings.collectAsStateWithLifecycle()
+    val timing = sample
+    if (timing == null) {
+        Text("Ждём установки VPN в Android", color = Muted)
+        return
+    }
+    Surface(color = Raised, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Запуск VPN", color = Ink, fontWeight = FontWeight.SemiBold)
+            Metric("До первого READY", timing.firstReadyMs?.let { "$it мс" } ?: "—")
+            timing.firstReadyAttempt?.let { Metric("Успешная попытка", it.toString()) }
+            HorizontalDivider(color = Muted.copy(alpha = .2f))
+            Metric("Запуск службы и потока", "${timing.workerMs} мс")
+            Metric("Чтение профиля", "${timing.profileMs} мс")
+            Metric("Подготовка интерфейса", "${timing.builderMs} мс")
+            Metric("Загрузка правил", "${timing.loadRulesMs} мс")
+            Metric("Прямых маршрутов", timing.excludedRoutes.toString())
+            Metric("Добавление исключений", "${timing.applyRulesMs} мс")
+            Metric("Ожидание адреса телефона", "${timing.addressWaitMs} мс")
+            Metric("Установка VPN в Android", "${timing.establishMs} мс")
+            Metric("До уведомления о сети VPN", timing.defaultVpnMs?.let { "$it мс" } ?: "—")
+            timing.latestReadyAttempt?.let { attempt ->
+                HorizontalDivider(color = Muted.copy(alpha = .2f))
+                Text("Последнее подключение · № $attempt", color = Ink, fontWeight = FontWeight.SemiBold)
+                Metric("Открытие сокета", "${timing.socketMs} мс")
+                Metric("До READY после сокета", "${timing.handshakeMs} мс")
+            }
+            if (timing.handovers > 0) Metric("Перезапусков при смене сети", timing.handovers.toString())
+            if (timing.manualRestarts > 0) Metric("Ручных переподключений", timing.manualRestarts.toString())
+            timing.lastFailure?.let { last ->
+                HorizontalDivider(color = Muted.copy(alpha = .2f))
+                Text("Последнее завершение · № ${last.number}", color = Ink, fontWeight = FontWeight.SemiBold)
+                Text("${last.stage.label} · ${last.label}", color = Muted)
+                Metric("От начала попытки", "${last.elapsedMs} мс")
+            }
+            Text("Первый READY отсчитывается от команды запуска VPN. Android может сообщить о сети параллельно с подключением.",
+                color = Muted, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun UploadDetails() {
+    var expanded by remember { mutableStateOf(false) }
+    TextButton(onClick = { expanded = !expanded }) {
+        Text(if (expanded) "Скрыть статистику отправки" else "Статистика отправки")
+    }
+    if (!expanded) return
+    val sample by TunnelService.upload.collectAsStateWithLifecycle()
+    val marker by TunnelService.uploadMarker.collectAsStateWithLifecycle()
+    val latest = sample
+    if (latest == null) {
+        Text("Ждём данные туннеля", color = Muted)
+        return
+    }
+    val start = marker
+    val interval = start?.let { latest.after(it) }
+    val stats = interval ?: latest
+    val wait = stats.averageWaitMs?.let {
+        String.format(java.util.Locale("ru"), "%.1f мс", it)
+    } ?: "—"
+    Surface(color = Raised, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (start != null && interval != null) {
+                val elapsed = (latest.sampledAtMs - start.sampledAtMs) / 1000
+                Text("С отметки · $elapsed с", color = Ink, fontWeight = FontWeight.SemiBold)
+            } else {
+                Text("С начала работы VPN", color = Ink, fontWeight = FontWeight.SemiBold)
+            }
+            TextButton(onClick = {
+                TunnelService.uploadMarker.value = if (start == null) TunnelService.upload.value else null
+            }) {
+                Text(if (start == null) "Отметить начало интервала" else "Показать всю сессию")
+            }
+            Metric("Заполнений очереди", stats.full.toString())
+            Metric("Время с полной очередью", formatQueueTime(stats.fullUs))
+            if (stats.currentFullUs > 0) {
+                Metric("Текущая пауза чтения", formatQueueTime(stats.currentFullUs))
+            }
+            Metric("Пакетов выдано из очереди", stats.dequeued.toString())
+            Metric("Среднее ожидание в очереди", wait)
+            Metric("Осталось при закрытии сессий", stats.leftOnClose.toString())
+            HorizontalDivider(color = Muted.copy(alpha = .2f))
+            if (stats.tcpSamples > 0) {
+                Metric("Подтверждено до релея", String.format(java.util.Locale("ru"),
+                    "%.2f МБ", stats.ackedBytes / 1e6))
+                Metric("Повторных сегментов TCP", stats.retransmitted.toString())
+            } else {
+                Text("Пока нет данных внешнего TCP", color = Muted)
+            }
+            Text("Отметка берётся по последней выборке. Подтверждения TCP относятся к релею. Доставку файла показывает приложение отправителя.",
+                color = Muted, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun Metric(name: String, value: String) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(name, Modifier.weight(1f), color = Muted, style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.width(10.dp))
+        Text(value, color = Ink, fontWeight = FontWeight.Medium)
+    }
+}
+
+private fun formatQueueTime(us: Long): String = when {
+    us == 0L -> "0 мс"
+    us < 1_000L -> "< 1 мс"
+    us < 1_000_000L -> "${us / 1000} мс"
+    else -> String.format(java.util.Locale("ru"), "%.2f с", us / 1e6)
 }
 
 @Composable
 private fun SplitRules(current: String, active: Boolean, save: (String) -> Unit, close: () -> Unit) {
     val context = LocalContext.current
     var text by remember { mutableStateOf(current) }
-    val error = if (text.isBlank()) null else runCatching {
-        Split.parse(text) { cc ->
-            runCatching { context.assets.open("geoip/$cc-v4.zone").close() }.isSuccess
-        }
-    }.exceptionOrNull()?.message
+    val error = remember(text, context) {
+        if (text.isBlank()) null else runCatching {
+            Split.parse(text) { cc -> Split.hasCountry(context, cc) }
+        }.exceptionOrNull()?.message
+    }
     AlertDialog(
         onDismissRequest = close, title = { Text("Split-правила") },
         text = {

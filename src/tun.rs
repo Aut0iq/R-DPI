@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // (packets injected back towards the user).
 pub static TUN_FD_READ: AtomicU64 = AtomicU64::new(0);
 pub static TUN_FD_WRITTEN: AtomicU64 = AtomicU64::new(0);
-pub static UPLOAD_DROPS: AtomicU64 = AtomicU64::new(0);
 
 pub struct Tun {
     file: File,
@@ -146,17 +145,15 @@ impl Tun {
 // endpoint commits to a segment size. Preserve the existing checksum delta,
 // including when a NOP places the MSS option at an odd byte offset.
 pub(crate) fn clamp_mss(ip: &mut [u8], mtu: usize) {
-    let (mut next, mut off) = match ip.first().map(|b| b >> 4) {
-        Some(4) if ip.len() >= 20 && ip[0] == 0x45 => (ip[9], 20),
-        Some(6) if ip.len() >= 40 => (ip[6], 40),
+    let off = match ip.first().map(|b| b >> 4) {
+        Some(4) if ip.len() >= 20 && ip[0] == 0x45 && ip[9] == 6 => 20,
+        Some(6) => {
+            let Some((6, tcp)) = ipv6_payload(ip) else { return };
+            ip.len() - tcp.len()
+        }
         _ => return,
     };
-    while matches!(next, 0 | 43 | 60) && ip[0] >> 4 == 6 {
-        if off + 2 > ip.len() { return; }
-        next = ip[off];
-        off += 8 * (1 + ip[off + 1] as usize);
-    }
-    if next != 6 || off + 20 > ip.len() || ip[off + 13] & 2 == 0 { return; }
+    if off + 20 > ip.len() || ip[off + 13] & 2 == 0 { return; }
     let tcp = &mut ip[off..];
     let end = usize::from(tcp[12] >> 4) * 4;
     if end > tcp.len() || mtu <= off + 20 { return; }
@@ -274,23 +271,23 @@ fn fragmentation_needed6(dropped: &[u8], mtu: usize) -> Option<Vec<u8>> {
 }
 
 fn chain_has_no_fragment(packet: &[u8]) -> bool {
-    let mut next = packet[6];
-    let mut offset = 40usize;
+    ipv6_payload(packet).is_some()
+}
+
+// Keep validation and flow scheduling on the same extension-header walk.
+// Unknown next headers are opaque. Fragments and truncated chains are rejected.
+pub(crate) fn ipv6_payload(packet: &[u8]) -> Option<(u8, &[u8])> {
+    let mut next = *packet.get(6)?;
+    let mut payload = packet.get(40..)?;
     loop {
         match next {
             0 | 43 | 60 => {
-                if offset + 2 > packet.len() {
-                    return false;
-                }
-                let len = (packet[offset + 1] as usize + 1) * 8;
-                if offset + len > packet.len() {
-                    return false;
-                }
-                next = packet[offset];
-                offset += len;
+                let len = (usize::from(*payload.get(1)?) + 1) * 8;
+                next = payload[0];
+                payload = payload.get(len..)?;
             }
-            44 => return false,
-            _ => return true,
+            44 => return None,
+            _ => return Some((next, payload)),
         }
     }
 }

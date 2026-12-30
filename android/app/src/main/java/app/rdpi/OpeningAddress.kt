@@ -11,11 +11,13 @@ internal class OpeningAddress {
     val value = current.asStateFlow()
     private var opened = false
     private var pending: CountDownLatch? = null
+    private var requestedNanos = 0L
 
     @Synchronized
     fun open(): CountDownLatch {
         opened = true
         pending?.countDown()
+        requestedNanos = System.nanoTime()
         return CountDownLatch(1).also { pending = it }
     }
 
@@ -43,9 +45,16 @@ internal class OpeningAddress {
 
     /** Called on the VPN worker, never the main thread. Discard late results. */
     fun beforeTunnel(timeoutMs: Long = 1500) {
-        val request = synchronized(this) { pending } ?: return
+        val (request, age) = synchronized(this) {
+            val active = pending ?: return
+            active to (System.nanoTime() - requestedNanos).coerceAtLeast(0L)
+        }
         try {
-            request.await(timeoutMs, TimeUnit.MILLISECONDS)
+            // Opening the app may have started the lookup well before the tap.
+            // Do not restart the same 1.5 s allowance when the service starts.
+            val remaining = TimeUnit.MILLISECONDS.toNanos(1500L) - age
+            val wait = minOf(remaining, TimeUnit.MILLISECONDS.toNanos(timeoutMs))
+            if (wait > 0) request.await(wait, TimeUnit.NANOSECONDS)
         } finally {
             complete(request, null)
         }
