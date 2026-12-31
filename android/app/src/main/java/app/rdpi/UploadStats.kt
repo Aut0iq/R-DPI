@@ -11,6 +11,7 @@ internal data class UploadStats(
     val tcpSamples: Long,
     val fullUs: Long,
     val currentFullUs: Long,
+    val dropped: Long,
     val sampledAtMs: Long,
 ) {
     val averageWaitMs: Double?
@@ -24,7 +25,7 @@ internal data class UploadStats(
         if (elapsedFull < 0 || full < start.full || dequeued < start.dequeued ||
             waitUs < start.waitUs || leftOnClose < start.leftOnClose ||
             ackedBytes < start.ackedBytes || retransmitted < start.retransmitted ||
-            tcpSamples < start.tcpSamples) return null
+            tcpSamples < start.tcpSamples || dropped < start.dropped) return null
         return UploadStats(
             full - start.full,
             dequeued - start.dequeued,
@@ -35,6 +36,7 @@ internal data class UploadStats(
             tcpSamples - start.tcpSamples,
             elapsedFull,
             minOf(currentFullUs, elapsedFull),
+            dropped - start.dropped,
             sampledAtMs,
         )
     }
@@ -42,14 +44,13 @@ internal data class UploadStats(
     companion object {
         // Same order as android_upload_totals() in src/upload.rs.
         fun since(start: LongArray?, current: LongArray?, sampledAtMs: Long): UploadStats? {
-            if (start == null || current == null || start.size != 9 || current.size != 9) return null
-            // Only the first eight fields are cumulative. The live interval
-            // returns to zero as soon as the first slot becomes available.
-            if ((0..7).any { current[it] < start[it] }) return null
+            if (start == null || current == null || start.size != 10 || current.size != 10) return null
+            // Only the current full interval can decrease when a slot opens.
+            if (current.indices.any { it != 8 && current[it] < start[it] }) return null
             fun delta(i: Int) = current[i] - start[i]
             return UploadStats(
                 delta(0), delta(1), delta(2), delta(3), delta(4), delta(5),
-                delta(6), delta(7), current[8], sampledAtMs
+                delta(6), delta(7), current[8], delta(9), sampledAtMs
             )
         }
     }

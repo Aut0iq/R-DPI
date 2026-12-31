@@ -484,8 +484,9 @@ private fun UploadDetails() {
             Metric("Заполнений очереди", stats.full.toString())
             Metric("Время с полной очередью", formatQueueTime(stats.fullUs))
             if (stats.currentFullUs > 0) {
-                Metric("Текущая пауза чтения", formatQueueTime(stats.currentFullUs))
+                Metric("Очередь заполнена уже", formatQueueTime(stats.currentFullUs))
             }
+            Metric("Сброшено при переполнении", stats.dropped.toString())
             Metric("Пакетов выдано из очереди", stats.dequeued.toString())
             Metric("Среднее ожидание в очереди", wait)
             Metric("Осталось при закрытии сессий", stats.leftOnClose.toString())

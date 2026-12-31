@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 // Each packet is bounded by the TUN MTU (1280 on Android).
 const PACKETS: usize = 96;
+// Allow brief bursts to drain without discarding data. Only an unbroken
+// backlog of at least half the queue may activate overflow admission.
+const PERSISTENT: Duration = Duration::from_millis(100);
 pub(crate) const READ_BATCH: usize = 16;
 
 // Monotonic totals, like TUN_FD_READ. No packet data or flow identifiers
@@ -16,6 +19,7 @@ static WAIT_US: AtomicU64 = AtomicU64::new(0);
 static DEQUEUED: AtomicU64 = AtomicU64::new(0);
 static LEFT_ON_CLOSE: AtomicU64 = AtomicU64::new(0);
 static TCP_ACKED: AtomicU64 = AtomicU64::new(0);
+static SHED: AtomicU64 = AtomicU64::new(0);
 static TCP_RETRANS: AtomicU64 = AtomicU64::new(0);
 static TCP_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
@@ -54,9 +58,9 @@ pub(crate) fn account_tcp(acked: u64, retrans: u32) {
     TCP_SAMPLES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Process counters followed by the age of the current full interval.
+/// Process counters, current full interval at index 8, overflow drops at 9.
 /// Sample pairs for TCP_INFO are always from the same external socket.
-pub fn android_upload_totals() -> [i64; 9] {
+pub fn android_upload_totals() -> [i64; 10] {
     let (events, full, current) = {
         let pressure = PRESSURE.lock().unwrap_or_else(|e| e.into_inner());
         let current = pressure.started.map(|at| at.elapsed()).unwrap_or_default();
@@ -72,6 +76,7 @@ pub fn android_upload_totals() -> [i64; 9] {
         TCP_SAMPLES.load(Ordering::Relaxed) as i64,
         full.as_micros() as i64,
         current.as_micros() as i64,
+        SHED.load(Ordering::Relaxed) as i64,
     ]
 }
 
@@ -115,28 +120,62 @@ pub(crate) struct Upload {
     // Keep at most one empty allocation, never the packet bytes or flow key.
     spare: VecDeque<Pending>,
     packets: usize,
+    busy_since: Option<Instant>,
 }
 
 impl Upload {
-    pub fn has_room(&self) -> bool {
-        self.packets < PACKETS
+    // A full queue can initially stop TUN reads. The timeout only changes
+    // local poll eligibility. It does not send anything to the network.
+    pub fn pause(&self, now: Instant) -> Option<Duration> {
+        if self.packets < PACKETS {
+            return None;
+        }
+        let age = now.saturating_duration_since(self.busy_since?);
+        PERSISTENT.checked_sub(age).filter(|left| !left.is_zero())
     }
 
-    // Reserve room before the read: a packet taken from TUN cannot be put
-    // back. A bounded batch also lets the caller service cancel and TCP.
+    // Make room for a shorter flow only when this improves the balance.
+    // Always retain at least one packet of each active flow. No reordering
+    // of the surviving packets, no second congestion window or retransmit.
+    fn admit_at_capacity(&mut self, incoming: Flow) -> bool {
+        let own = self.flows.get(&incoming).map_or(0, VecDeque::len);
+        let Some(longest) = self.flows.values_mut().max_by_key(|q| q.len()) else {
+            return false;
+        };
+        if longest.len() <= own + 1 {
+            return false;
+        }
+        longest.pop_back();
+        true
+    }
+
     pub fn fill(&mut self, mut read: impl FnMut() -> io::Result<Option<Vec<u8>>>) -> io::Result<()> {
-        for _ in 0..READ_BATCH.min(PACKETS - self.packets) {
+        let persistent = self.busy_since.is_some_and(|since| since.elapsed() >= PERSISTENT);
+        let budget = if persistent { READ_BATCH } else { READ_BATCH.min(PACKETS - self.packets) };
+        for _ in 0..budget {
             let Some(packet) = read()? else { break };
             let key = Flow::of(&packet);
+            let full = self.packets == PACKETS;
+            if full {
+                SHED.fetch_add(1, Ordering::Relaxed);
+                if !self.admit_at_capacity(key) {
+                    continue;
+                }
+            }
             let queue = self.flows.entry(key).or_insert_with(|| std::mem::take(&mut self.spare));
             if queue.is_empty() {
                 self.active.push_back(key);
             }
             let queued = Instant::now();
             queue.push_back(Pending { packet, queued });
-            self.packets += 1;
-            if self.packets == PACKETS {
-                entered_full(queued);
+            if !full {
+                self.packets += 1;
+                if self.packets == PACKETS / 2 {
+                    self.busy_since = Some(queued);
+                }
+                if self.packets == PACKETS {
+                    entered_full(queued);
+                }
             }
         }
         Ok(())
@@ -156,6 +195,9 @@ impl Upload {
             left_full();
         }
         self.packets -= 1;
+        if self.packets < PACKETS / 2 {
+            self.busy_since = None;
+        }
         let wait = now.saturating_duration_since(pending.queued);
         WAIT_US.fetch_add(wait.as_micros() as u64, Ordering::Relaxed);
         DEQUEUED.fetch_add(1, Ordering::Relaxed);
@@ -190,28 +232,65 @@ mod tests {
     }
 
     #[test]
-    fn full_queue_stops_before_read_and_resumes_after_one_slot() {
+    fn short_flow_gets_a_turn_without_disturbing_bulk_fifo() {
         let mut upload = Upload::default();
-        let mut next = 0;
-        while upload.has_room() {
-            upload.fill(|| {
-                let ip = packet(1, next);
-                next += 1;
-                Ok(Some(ip))
-            }).unwrap();
+        let mut bulk = (0..PACKETS).map(|i| packet(1, i as u8));
+        while upload.packets < PACKETS {
+            upload.fill(|| Ok(bulk.next())).unwrap();
         }
-        assert_eq!(usize::from(next), PACKETS);
-        upload.fill(|| panic!("read from a full queue")).unwrap();
+        upload.busy_since = Some(Instant::now() - PERSISTENT);
+        let mut extra = [packet(1, 200), packet(2, 0), packet(2, 1)].into_iter();
+        upload.fill(|| Ok(extra.next())).unwrap();
+        assert_eq!(upload.packets, PACKETS);
         assert_eq!(upload.pop(), Some(packet(1, 0)));
-        let mut short = Some(packet(2, 0));
-        upload.fill(|| Ok(Some(short.take().expect("only one free slot")))).unwrap();
-        assert_eq!(upload.pop(), Some(packet(1, 1)));
         assert_eq!(upload.pop(), Some(packet(2, 0)));
-        for i in 2..PACKETS {
+        assert_eq!(upload.pop(), Some(packet(1, 1)));
+        assert_eq!(upload.pop(), Some(packet(2, 1)));
+        for i in 2..PACKETS - 2 {
             assert_eq!(upload.pop(), Some(packet(1, i as u8)));
         }
         assert!(upload.is_empty());
-        assert!(upload.pop().is_none());
+    }
+
+    #[test]
+    fn short_bursts_pause_and_rearm_after_the_backlog_drains() {
+        let mut upload = Upload::default();
+        for round in 0..2 {
+            while upload.packets < PACKETS {
+                upload.fill(|| Ok(Some(packet(1, round)))).unwrap();
+            }
+            let start = upload.busy_since.expect("queue crossed half capacity");
+            assert_eq!(upload.pause(start), Some(PERSISTENT));
+            assert_eq!(upload.pause(start + PERSISTENT / 2), Some(PERSISTENT / 2));
+            assert_eq!(upload.pause(start + PERSISTENT), None);
+            for _ in 0..PACKETS / 2 {
+                assert!(upload.pop().is_some());
+            }
+            assert_eq!(upload.busy_since, Some(start));
+            assert!(upload.pop().is_some());
+            assert!(upload.busy_since.is_none());
+            assert!(upload.pause(start).is_none());
+        }
+    }
+
+    #[test]
+    fn full_queue_limits_work_and_preserves_equal_shares() {
+        let mut upload = Upload::default();
+        let mut input = (0..PACKETS).map(|i| packet((i % 2) as u16, (i / 2) as u8));
+        while upload.packets < PACKETS {
+            upload.fill(|| Ok(input.next())).unwrap();
+        }
+        upload.busy_since = Some(Instant::now() - PERSISTENT);
+        let mut reads = 0;
+        upload.fill(|| {
+            reads += 1;
+            Ok(Some(packet(1, 255)))
+        }).unwrap();
+        assert_eq!(reads, READ_BATCH);
+        for i in 0..PACKETS {
+            assert_eq!(upload.pop(), Some(packet((i % 2) as u16, (i / 2) as u8)));
+        }
+        assert!(upload.is_empty());
     }
 
     #[test]
@@ -220,13 +299,18 @@ mod tests {
         let mut input = (0..1024).map(|port| packet(port, 0));
         upload.fill(|| Ok(input.next())).unwrap();
         assert_eq!(upload.packets, READ_BATCH);
-        while upload.has_room() {
+        while upload.packets < PACKETS {
             upload.fill(|| Ok(input.next())).unwrap();
         }
         assert_eq!(upload.packets, PACKETS);
         assert_eq!(input.len(), 1024 - PACKETS);
+        upload.busy_since = Some(Instant::now() - PERSISTENT);
         assert_eq!(upload.flows.len(), PACKETS);
-        while upload.pop().is_some() {}
+        upload.fill(|| Ok(input.next())).unwrap();
+        assert_eq!(upload.flows.len(), PACKETS);
+        for i in 0..PACKETS {
+            assert_eq!(upload.pop(), Some(packet(i as u16, 0)));
+        }
         assert!(upload.flows.is_empty());
         assert!(upload.active.is_empty());
     }

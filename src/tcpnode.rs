@@ -293,9 +293,8 @@ impl StreamClient {
                 }
                 local_work = !q.is_empty() && pipe.can_queue() && end.flow.can_read(now);
             }
-            // A full Android queue blocks only TUN reads. The socket remains
-            // polled for reads and writes, and cancel always stays armed.
-            let room = upload.as_ref().map_or_else(|| pipe.can_queue(), crate::upload::Upload::has_room);
+            let pause = upload.as_ref().and_then(|q| q.pause(now));
+            let room = if upload.is_some() { pause.is_none() } else { pipe.can_queue() };
             let can_read = room && end.flow.can_read(now);
             let mut fds = [
                 pollfd(pipe.fd(), pipe.writable()),
@@ -305,7 +304,7 @@ impl StreamClient {
             // A partial drain must not sleep until another fd becomes ready.
             // As soon as either limit blocks, resume normal blocking poll.
             let delay = if local_work { Duration::ZERO } else { end.flow.wait(now) };
-            wait(&mut fds, delay)?;
+            wait(&mut fds, pause.map_or(delay, |left| left.min(delay)))?;
             if fds[2].revents != 0 {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "client stopped"));
             }
