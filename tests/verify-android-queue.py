@@ -9,7 +9,7 @@ from statistics import median
 root = Path(__file__).resolve().parents[1]
 versions = ("0.4.21", "0.4.22")
 # Outer TCP algorithm, initial rate, low rate, total bytes, pairs, other arm.
-series = {
+series_422 = {
     "steady": ("bbr", 4, 4, 1_800_000, 2, "0.4.21"),
     "slow": ("bbr", 4, 0.6, 1_800_000, 2, "0.4.21"),
     "fast": ("bbr", 16, 1.8, 4_200_000, 2, "0.4.21"),
@@ -18,6 +18,12 @@ series = {
     "batch4": ("bbr", 16, 1.8, 4_200_000, 4, "batch4"),
     "cubic": ("cubic", 16, 1.8, 4_200_000, 4, "0.4.21"),
     "cubic-persistent": ("cubic", 16, 1.8, 4_200_000, 4, "cubic-persistent"),
+}
+series_423 = {
+    "deep384": ("cubic", 16, 1.8, 4_200_000, 4, "deep384"),
+    "interval8": ("cubic", 16, 1.8, 4_200_000, 4, "interval8"),
+    "early": ("cubic", 16, 1.8, 4_200_000, 4, "early"),
+    "early-bbr": ("bbr", 16, 1.8, 4_200_000, 4, "early-bbr"),
 }
 
 
@@ -68,18 +74,18 @@ def phone():
         print(*key, "median ms", median(times))
 
 
-def lab():
-    print("Isolated Android emulator / JNI")
+def lab(version, series):
+    print("Isolated Android emulator / JNI", version)
     groups = {}
     missing = total = 0
-    path = root / "tests/android-queue-0.4.22.jsonl"
+    path = root / f"tests/android-queue-{version}.jsonl"
     for line in path.read_text(encoding="utf-8").splitlines():
         row = json.loads(line)
         name = row["series"]
         algo, rate, dip, size, _, other = series[name]
         assert row["mode"] == "tls" and row["algorithm"] == algo
         assert (row["rate_mbps"], row["dip_mbps"], row["bytes"]) == (rate, dip, size)
-        assert row["variant"] in ("0.4.22", other)
+        assert row["variant"] in (version, other)
         assert row["leg"] == "first" and float(row["loss"]) == 0.25
         assert len(row["finished_ns"]) == 3
         assert 0 < min(row["finished_ns"]) <= max(row["finished_ns"]) <= row["elapsed_ns"]
@@ -108,7 +114,7 @@ def lab():
     assert groups.keys() == series.keys()
     for group, variants in groups.items():
         algo, rate, dip, size, pairs, other = series[group]
-        left, right = ("0.4.21", "0.4.22") if other == "0.4.21" else ("0.4.22", other)
+        left, right = (other, version) if other == "0.4.21" else (version, other)
         before, after = variants[left], variants[right]
         assert len(before) == pairs and before.keys() == after.keys()
         print(group, algo, rate, dip, size, pairs, "pairs,", left, "vs", right)
@@ -124,7 +130,12 @@ def lab():
                   sum(r["missing"] for r in arm.values()), "out of",
                   sum(r["count"] for r in arm.values()))
             if len(next(iter(arm.values()))["native"]) == 10:
-                print("    app overflow drops", sum(r["native"][9] for r in arm.values()))
+                counters = [r["native"] for r in arm.values()]
+                wait = sum(c[2] for c in counters)
+                count = sum(c[1] for c in counters)
+                print("    app queue drops", sum(c[9] for c in counters),
+                      "full events", sum(c[0] for c in counters),
+                      "mean wait ms", round(wait / count / 1000, 2) if count else None)
     print("Missing probes", missing, "out of", total)
 
 
@@ -132,4 +143,5 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O to enable measurement checks")
     phone()
-    lab()
+    lab("0.4.22", series_422)
+    lab("0.4.23", series_423)

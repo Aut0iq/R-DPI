@@ -47,8 +47,7 @@ fn replaceable_tcp(name: &[u8]) -> bool {
     matches!(name.split(|b| *b == 0).next(), Some(b"cubic" | b"reno"))
 }
 
-#[cfg(any(target_os = "android", test))]
-fn android_tcp(fd: RawFd) -> bool {
+fn tcp_algorithm(fd: RawFd) -> Option<[u8; 16]> {
     let mut name = [0u8; 16];
     let mut len = name.len() as libc::socklen_t;
     let rc = unsafe {
@@ -60,7 +59,16 @@ fn android_tcp(fd: RawFd) -> bool {
             &mut len,
         )
     };
-    if rc != 0 || !replaceable_tcp(&name) {
+    (rc == 0).then_some(name)
+}
+
+pub(crate) fn uses_cubic(fd: RawFd) -> bool {
+    tcp_algorithm(fd).is_some_and(|name| name.starts_with(b"cubic\0"))
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_tcp(fd: RawFd) -> bool {
+    if !tcp_algorithm(fd).is_some_and(|name| replaceable_tcp(&name)) {
         return false;
     }
     unsafe {
@@ -388,6 +396,7 @@ mod tests {
             assert!(!replaceable_tcp(name.as_bytes()));
         }
         assert!(!android_tcp(-1));
+        assert!(!uses_cubic(-1));
     }
 
     #[test]

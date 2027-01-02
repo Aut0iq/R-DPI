@@ -325,7 +325,7 @@ impl StreamClient {
             if fds[1].revents & libc::POLLIN != 0 {
                 if let Some(q) = upload.as_mut().filter(|q| !q.is_empty() || !pipe.can_queue()) {
                     if end.flow.can_read(Instant::now()) {
-                        q.fill(|| tun.read(true))?;
+                        q.fill_from_tun(pipe.fd(), || tun.read(true))?;
                     }
                 } else {
                     end.forward_tun(tun, true, pipe.tun_budget(), &mut pipe)?;

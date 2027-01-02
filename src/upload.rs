@@ -8,8 +8,13 @@ use std::time::{Duration, Instant};
 
 // Each packet is bounded by the TUN MTU (1280 on Android).
 const PACKETS: usize = 96;
-// Allow brief bursts to drain without discarding data. Only an unbroken
-// backlog of at least half the queue may activate overflow admission.
+// Signal a bulk sender before a full queue causes consecutive drops.
+const EARLY_THRESHOLD: usize = 32;
+const BULK_BACKLOG: usize = 10;
+const LARGE_PACKET: usize = 1000;
+const SIGNAL_INTERVAL: Duration = Duration::from_millis(200);
+// Only an unbroken backlog of at least half the queue may activate
+// admission at the hard limit. Earlier signals do not reset this timer.
 const PERSISTENT: Duration = Duration::from_millis(100);
 pub(crate) const READ_BATCH: usize = 16;
 
@@ -58,7 +63,7 @@ pub(crate) fn account_tcp(acked: u64, retrans: u32) {
     TCP_SAMPLES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Process counters, current full interval at index 8, overflow drops at 9.
+/// Process counters, current full interval at index 8, all queue drops at 9.
 /// Sample pairs for TCP_INFO are always from the same external socket.
 pub fn android_upload_totals() -> [i64; 10] {
     let (events, full, current) = {
@@ -121,6 +126,9 @@ pub(crate) struct Upload {
     spare: VecDeque<Pending>,
     packets: usize,
     busy_since: Option<Instant>,
+    cubic: Option<bool>,
+    // At most one timestamp per nonempty flow. Retire it with the flow.
+    signalled: HashMap<Flow, Instant>,
 }
 
 impl Upload {
@@ -149,13 +157,41 @@ impl Upload {
         true
     }
 
-    pub fn fill(&mut self, mut read: impl FnMut() -> io::Result<Option<Vec<u8>>>) -> io::Result<()> {
+    fn early_drop(&mut self, key: Flow, len: usize, now: Instant) -> bool {
+        if self.cubic != Some(true) || self.packets < EARLY_THRESHOLD
+            || key.protocol != 6 || len < LARGE_PACKET
+            || self.flows.get(&key).is_none_or(|q| q.len() < BULK_BACKLOG)
+            || self.signalled.get(&key).is_some_and(|last| now.duration_since(*last) < SIGNAL_INTERVAL)
+        {
+            return false;
+        }
+        self.signalled.insert(key, now);
+        true
+    }
+
+    // Sample the effective algorithm once per session on first backlog.
+    // An unsupported query, BBR or a vendor algorithm keeps the old policy.
+    pub fn fill_from_tun(
+        &mut self,
+        fd: std::os::fd::RawFd,
+        read: impl FnMut() -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<()> {
+        self.cubic.get_or_insert_with(|| crate::stream::uses_cubic(fd));
+        self.fill(read)
+    }
+
+    fn fill(&mut self, mut read: impl FnMut() -> io::Result<Option<Vec<u8>>>) -> io::Result<()> {
         let persistent = self.busy_since.is_some_and(|since| since.elapsed() >= PERSISTENT);
         let budget = if persistent { READ_BATCH } else { READ_BATCH.min(PACKETS - self.packets) };
         for _ in 0..budget {
             let Some(packet) = read()? else { break };
             let key = Flow::of(&packet);
             let full = self.packets == PACKETS;
+            let queued = Instant::now();
+            if !full && self.early_drop(key, packet.len(), queued) {
+                SHED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if full {
                 SHED.fetch_add(1, Ordering::Relaxed);
                 if !self.admit_at_capacity(key) {
@@ -166,7 +202,6 @@ impl Upload {
             if queue.is_empty() {
                 self.active.push_back(key);
             }
-            let queued = Instant::now();
             queue.push_back(Pending { packet, queued });
             if !full {
                 self.packets += 1;
@@ -186,6 +221,7 @@ impl Upload {
         let queue = self.flows.get_mut(&key).expect("active flow");
         let pending = queue.pop_front().expect("nonempty flow");
         if queue.is_empty() {
+            self.signalled.remove(&key);
             self.spare = self.flows.remove(&key).expect("retiring active flow");
         } else {
             self.active.push_back(key);
@@ -223,12 +259,70 @@ mod tests {
     use super::*;
 
     fn packet(port: u16, seq: u8) -> Vec<u8> {
-        let mut p = vec![0; 1280];
+        let mut p = vec![0; 128];
         p[0] = 0x45;
         p[9] = 6;
         p[20..22].copy_from_slice(&port.to_be_bytes());
         p[40] = seq;
         p
+    }
+
+    #[test]
+    fn early_drop_is_local_to_a_backlogged_tcp_flow() {
+        let mut upload = Upload::default();
+        upload.cubic = Some(true);
+        let mut large = packet(1, 200);
+        large.resize(1280, 0);
+        let key = Flow::of(&large);
+        let mut input = (0..EARLY_THRESHOLD).map(|i| packet(1, i as u8));
+        while upload.packets < EARLY_THRESHOLD {
+            assert!(!upload.early_drop(key, large.len(), Instant::now()));
+            upload.fill(|| Ok(input.next())).unwrap();
+        }
+        assert!(!upload.early_drop(key, LARGE_PACKET - 1, Instant::now()));
+        assert!(!upload.early_drop(Flow::of(&packet(2, 0)), large.len(), Instant::now()));
+        let mut next = Some(large);
+        upload.fill(|| Ok(next.take())).unwrap();
+        assert!(next.is_none());
+        assert_eq!(upload.packets, EARLY_THRESHOLD);
+        let at = upload.signalled[&key];
+        assert!(!upload.early_drop(key, LARGE_PACKET, at + SIGNAL_INTERVAL / 2));
+        assert!(upload.early_drop(key, LARGE_PACKET, at + SIGNAL_INTERVAL));
+        for i in 0..EARLY_THRESHOLD {
+            assert_eq!(upload.pop(), Some(packet(1, i as u8)));
+        }
+        assert!(upload.signalled.is_empty());
+    }
+
+    #[test]
+    fn early_drop_spares_udp_and_small_tcp_backlogs() {
+        let mut upload = Upload::default();
+        upload.cubic = Some(true);
+        let mut datagram = packet(1, 0);
+        datagram[9] = 17;
+        datagram.resize(1280, 0);
+        while upload.packets < EARLY_THRESHOLD {
+            upload.fill(|| Ok(Some(datagram.clone()))).unwrap();
+        }
+        let now = Instant::now();
+        assert!(!upload.early_drop(Flow::of(&datagram), datagram.len(), now));
+        let mut input = (0..BULK_BACKLOG - 1).map(|i| packet(2, i as u8));
+        upload.fill(|| Ok(input.next())).unwrap();
+        assert!(!upload.early_drop(Flow::of(&packet(2, 0)), LARGE_PACKET, now));
+        assert!(upload.signalled.is_empty());
+    }
+
+    #[test]
+    fn unavailable_algorithm_keeps_full_capacity_without_early_drops() {
+        let mut upload = Upload::default();
+        let mut large = packet(1, 0);
+        large.resize(1280, 0);
+        for _ in 0..PACKETS / READ_BATCH {
+            upload.fill_from_tun(-1, || Ok(Some(large.clone()))).unwrap();
+        }
+        assert_eq!(upload.cubic, Some(false));
+        assert_eq!(upload.packets, PACKETS);
+        assert!(upload.signalled.is_empty());
     }
 
     #[test]
